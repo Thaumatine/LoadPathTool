@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Force flow in a 3D casting</title>
+<meta name="claude:search" content="Interactive 3D load path explorer for a four-legged iron casting. Drag to rotate and cut the model open. See force flow lines, the force through one bar, what moved when the ring is removed or a gap closes, and stiffness maps for load balance, U* index and deflection. Finite element load path viewer.">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9eaec,#141517);--ink:light-dark(#111,#f1f1f1);--soft:light-dark(#50545a,#a9adb3);--line:light-dark(#b9bcc1,#3a3d42);--hot:light-dark(#d94300,#ff6a26)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Geist,system-ui,sans-serif;overflow-x:clip}
+h1{font-size:clamp(26px,6vw,38px);line-height:1.08;font-weight:500;margin:0 0 6px}
+main{max-width:1100px;margin:auto;padding:18px 16px 32px}p{margin:0;max-width:68ch}
+button:focus-visible,input:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body><main>
+<h1 id="h">Force flow in a 3D casting</h1>
+<p id="lead" style="color:var(--soft);min-height:3em">Loading the model…</p>
+<style>
+.tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin:14px 0 0;border:1px solid var(--ink)}
+.tabs button{font:500 15px/1.2 inherit;font-family:inherit;min-height:48px;padding:6px;border:0;background:none;color:var(--ink);cursor:pointer}
+.tabs button+button{border-left:1px solid var(--ink)}.tabs [aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0 0}.chips button{font:inherit;font-size:15px;min-height:44px;padding:0 12px;border:1px solid var(--line);background:none;color:var(--ink);cursor:pointer}.chips [aria-pressed=true]{border-color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink);font-weight:500}
+#stage{position:relative;height:min(62vh,620px);min-height:340px;margin:0 -16px;touch-action:none;cursor:grab;overflow:hidden}
+#stage canvas{display:block;width:100%;height:100%}
+.tag[hidden],label[hidden]{display:none!important}.tag{position:absolute;left:0;top:0;font-size:14px;line-height:1.2;font-weight:500;text-align:center;pointer-events:none;padding:3px 6px;background:var(--bg);border:1px solid var(--line);white-space:nowrap}
+.row{display:flex;flex-wrap:wrap;gap:8px 22px;align-items:center}
+.row label{display:flex;align-items:center;gap:10px;min-height:44px}
+input[type=range]{accent-color:var(--hot);width:150px;height:44px}input[type=checkbox]{accent-color:var(--hot);width:22px;height:22px}
+.row button{font:inherit;min-height:44px;padding:0 14px;border:1px solid var(--ink);background:none;color:var(--ink);cursor:pointer}
+</style>
+<div class="tabs" id="modes"><button id="flow">Flow</button><button id="through">Through a part</button><button id="moved">What moved</button><button id="ustar">Stiffness</button></div>
+<div class="chips" id="chips"></div>
+<div id="stage" aria-label="3D model, drag to rotate"></div>
+<div class="row">
+<label>Cut open <input id="cut" type="range" min="0" max="100" value="0"></label>
+<label id="magl"><input id="mag" type="checkbox"> Colour by flux</label>
+<label id="dotl"><input id="dots" type="checkbox" checked> Moving dots</label>
+<button id="reset">Reset view</button><span style="color:var(--soft);font-size:14px">Drag to rotate, pinch or scroll to zoom</span></div>
+<style>
+:root{--A:light-dark(#257de0,#338ced);--B:light-dark(#f47230,#e76624);--C:light-dark(#00b894,#00a888);--D:light-dark(#f2a600,#d28e05);--mid:light-dark(#dcdddf,#4a4c50);--a:light-dark(#8dbcf2,#28558f);--m:light-dark(#2a78d6,#5b9fec);--z:light-dark(#0d366b,#d9eaff)}
+.note{color:var(--soft);font-size:14px}.ramp{height:10px;margin:4px 0;background:linear-gradient(90deg,var(--a),var(--m),var(--z))}
+.ends{display:flex;justify-content:space-between;font-size:14px;color:var(--soft)}
+table{width:100%;border-collapse:collapse;margin:8px 0 14px;font-variant-numeric:tabular-nums}th,td{padding:9px 4px;text-align:right;border-bottom:1px solid var(--line)}th{font-weight:500;color:var(--soft);font-size:14px}th:first-child,td:first-child{text-align:left}
+.sw{display:inline-block;width:14px;height:14px;margin-right:8px;vertical-align:-1px}
+</style>
+<p id="per" style="font-weight:500;margin-top:8px"></p>
+<div id="key" hidden><div class="ramp"></div><div class="ends"><span id="mn"></span><span id="ml"></span><span id="mx"></span></div></div>
+<table style="margin-top:18px"><thead id="th"></thead><tbody id="bars"></tbody></table>
+<p class="note" id="nt"></p>
+<p class="note" style="margin-top:10px">The model: an iron casting on four feet. A is steel and bonded, B is steel in contact, C is steel with a 0.05 mm gap, D is polymer in contact. The load is 30 kN down and 9 kN sideways on the hub. It was solved with a small elastic test solver, not SOL 601.</p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>{
+const $=i=>document.getElementById(i),T=THREE,stage=$('stage');
+const POS={A:[-65,-65],B:[65,-65],C:[65,65],D:[-65,65]};
+const css=v=>{const e=document.createElement('i');e.style.color=`var(${v})`;document.body.append(e);const c=getComputedStyle(e).color;e.remove();return new T.Color(c)};
+const start={a:-.96,e:.42,d:470};let cam={...start},scene,camera,ren,data,cur='full',mode='flow',last={},flow,pulses=[],body=[],tags={},dirty=true;
+const plane=new T.Plane(new T.Vector3(0,1,0),1e4);
+const calm=matchMedia('(prefers-reduced-motion:reduce)').matches;if(calm)$('dots').checked=false;
+function build(){
+ for(const m of body){scene.remove(m);m.geometry.dispose()}body=[];
+ for(const p of data.parts){
+  const g=new T.BufferGeometry();g.setAttribute('position',new T.Float32BufferAttribute(p.v.map(x=>x/10),3));g.setIndex(p.f);g.computeVertexNormals();
+  const col=p.p==1?css('--soft'):css('--'+'ABCD'[p.p-2]);
+  const m=new T.Mesh(g,new T.MeshLambertMaterial({color:col,transparent:true,opacity:p.p==1?.12:.4,side:T.DoubleSide,depthWrite:false,clippingPlanes:[plane]}));m.renderOrder=2;
+  const l=new T.BufferGeometry();l.setAttribute('position',new T.Float32BufferAttribute(p.e.map(x=>x/10),3));
+  const s=new T.LineSegments(l,new T.LineBasicMaterial({color:css('--soft'),transparent:true,opacity:.75,clippingPlanes:[plane]}));
+  m.userData.p=p.p;scene.add(m,s);body.push(m,s)}
+}
+const geo=o=>{const g=new T.BufferGeometry();g.setAttribute('position',new T.Float32BufferAttribute(o.v.map(x=>x/10),3));g.setIndex(o.f);g.computeVertexNormals();return g};
+function lines(){
+ if(flow){scene.remove(flow);flow.traverse(o=>{o.geometry&&o.geometry.dispose()})}
+ flow=new T.Group();pulses=[];const v=data.views.find(v=>v.id==cur),r=['--a','--m','--z'].map(css),mag=$('mag').checked,su=!!v.vals;
+ const ramp=t=>t<.5?r[0].clone().lerp(r[1],t*2):r[1].clone().lerp(r[2],t*2-1);
+ const dv=['--m','--mid','--hot'].map(css),css3=x=>dv[1].clone().lerp(x<0?dv[0]:dv[2],Math.min(1,Math.abs(x)));
+ body.forEach(m=>{if(m.userData.p==1&&m.isMesh)m.visible=!su});
+ const mat=new T.MeshLambertMaterial({vertexColors:true,clippingPlanes:[plane]});
+ for(const [xyz,w,ft] of v.lines){const fc=css('--'+ft);
+  const P=[];for(let i=0;i<xyz.length;i+=3)P.push(new T.Vector3(xyz[i]/10,xyz[i+1]/10,xyz[i+2]/10));
+  const c=new T.CatmullRomCurve3(P,false,'centripetal'),n=P.length,g=new T.TubeGeometry(c,n,.8,6),q=g.attributes.position.count/(n+1),C=[];
+  for(let i=0;i<=n;i++){const k=mag?ramp(Math.min(1,w[Math.min(n-1,Math.round(i*(n-1)/n))]/v.max)):fc;for(let j=0;j<q;j++)C.push(k.r,k.g,k.b)}
+  g.setAttribute('color',new T.Float32BufferAttribute(C,3));flow.add(new T.Mesh(g,mat));
+  const L=[0];for(let i=1;i<n;i++)L.push(L[i-1]+P[i].distanceTo(P[i-1]));pulses.push({P,L,o:Math.random()*L[n-1]})}
+ if(su){const g=geo(data.surf),C=[];for(const x of v.vals){const k=v.div?css3(x):ramp(Math.max(0,Math.min(1,x/v.vmax)));C.push(k.r,k.g,k.b)}g.setAttribute('color',new T.Float32BufferAttribute(C,3));
+  flow.add(new T.Mesh(g,new T.MeshLambertMaterial({vertexColors:true,side:T.DoubleSide,clippingPlanes:[plane]})))}
+ if(v.region){const m=new T.Mesh(geo(data.regions[v.region]),new T.MeshLambertMaterial({color:css('--hot'),transparent:true,opacity:.38,side:T.DoubleSide,depthWrite:false,clippingPlanes:[plane]}));m.renderOrder=3;flow.add(m)}
+ if(pulses.length){const dots=new T.InstancedMesh(new T.SphereGeometry(1.5,8,6),new T.MeshBasicMaterial({color:css('--ink'),clippingPlanes:[plane]}),pulses.length);dots.name='d';dots.frustumCulled=false;flow.add(dots)}
+ const ar=v.arrow||'';if(ar.includes('z'))flow.add(new T.ArrowHelper(new T.Vector3(0,0,-1),new T.Vector3(0,0,158),42,css('--ink'),13,9));
+ if(ar.includes('x'))flow.add(new T.ArrowHelper(new T.Vector3(1,0,0),new T.Vector3(-75,0,104),42,css('--ink'),13,9));
+ scene.add(flow);$('h').textContent=v.title;$('lead').textContent=v.text;
+ $('per').textContent=su?'':`Each line ${v.mode=='moved'?'is':'carries'} ${v.per} N${v.mode=='moved'?' that moved from one foot to another':''}`+(mag?'':v.mode=='moved'?', coloured by the foot that gained it':', coloured by the foot it ends at');
+ $('key').hidden=!mag&&!su;document.querySelector('.ramp').style.background=v.div?'linear-gradient(90deg,var(--m),var(--mid),var(--hot))':'';$('mn').textContent=v.div?'evens out the load':su?'0':'0 MPa';$('ml').textContent=su?'':'force per area along the line';$('mx').textContent=v.div?'makes it more uneven':su?v.vmax+(v.id=='u'?' or more':'× average or more'):v.max.toFixed(0)+' MPa';
+ $('magl').hidden=$('dotl').hidden=su;
+ $('th').innerHTML='<tr>'+v.head.map(x=>`<th>${x}</th>`).join('')+'</tr>';
+ const sw=x=>/^[A-D]$/.test(x)?`<i class="sw" style="background:var(--${x})"></i>${x}`:x;
+ $('bars').innerHTML=v.rows.map(r=>'<tr>'+r.map(x=>`<td>${sw(x)}</td>`).join('')+'</tr>').join('');$('nt').textContent=v.note;
+ for(const k in tags){tags[k].dataset.off=v.tags[k]?'':1;tags[k].innerHTML=`${k}<br>${(v.mode=='moved'&&!/^(−|0\.0)/.test(v.tags[k])?'+':'')+(v.tags[k]||'')}`}
+ for(const b of $('modes').children)b.setAttribute('aria-pressed',b.id==mode);
+ $('chips').innerHTML=data.views.filter(x=>x.mode==mode).map(x=>`<button data-v="${x.id}" aria-pressed="${x.id==cur}">${x.label}</button>`).join('');dirty=true}
+function size(){const w=stage.clientWidth,h=stage.clientHeight;ren.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();dirty=true}
+const M=new T.Matrix4(),V=new T.Vector3();
+function frame(t){requestAnimationFrame(frame);const on=$('dots').checked,ds=flow.getObjectByName('d');if(ds)ds.visible=on;if(!(on&&ds)&&!dirty)return;dirty=false;
+ if(on&&ds){pulses.forEach((p,i)=>{const n=p.L.length,s=(p.o+t*.035)%p.L[n-1];let k=1;while(k<n-1&&p.L[k]<s)k++;V.lerpVectors(p.P[k-1],p.P[k],(s-p.L[k-1])/(p.L[k]-p.L[k-1]||1));ds.setMatrixAt(i,M.makeTranslation(V.x,V.y,V.z))});ds.instanceMatrix.needsUpdate=true}
+ const fit=Math.max(1,.95/camera.aspect),D=cam.d*fit,c=Math.cos(cam.e);camera.position.set(D*c*Math.cos(cam.a),D*c*Math.sin(cam.a),42+D*Math.sin(cam.e));camera.lookAt(0,0,48);
+ ren.render(scene,camera);
+ for(const k in tags){V.set(POS[k][0]*1.18,POS[k][1]*1.18,-14).project(camera);const e=tags[k],w=stage.clientWidth,x=Math.max(e.offsetWidth/2+4,Math.min(w-e.offsetWidth/2-4,(V.x+1)/2*w));const y=Math.max(0,Math.min(stage.clientHeight-e.offsetHeight-2,(1-V.y)/2*stage.clientHeight));e.hidden=!!e.dataset.off||plane.constant<1e3&&POS[k][1]<-plane.constant;e.style.transform=`translate(${x}px,${y}px) translate(-50%,0)`}}
+const pts=new Map();let gap=0;
+stage.addEventListener('pointerdown',e=>{stage.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);gap=0});
+stage.addEventListener('pointermove',e=>{const p=pts.get(e.pointerId);if(!p)return;const dx=e.clientX-p[0],dy=e.clientY-p[1];pts.set(e.pointerId,[e.clientX,e.clientY]);
+ if(pts.size==1){cam.a-=dx*.008;cam.e=Math.max(-1.2,Math.min(1.5,cam.e+dy*.008))}else{const [a,b]=[...pts.values()],g=Math.hypot(a[0]-b[0],a[1]-b[1]);if(gap)zoom(gap/g);gap=g}dirty=true});
+for(const n of ['pointerup','pointercancel'])stage.addEventListener(n,e=>{pts.delete(e.pointerId);gap=0});
+const zoom=f=>{cam.d=Math.max(130,Math.min(900,cam.d*f));dirty=true};
+stage.addEventListener('wheel',e=>{e.preventDefault();zoom(Math.exp(e.deltaY*.001))},{passive:false});
+$('modes').onclick=e=>{const b=e.target.closest('button');if(b){last[mode]=cur;mode=b.id;cur=last[mode]||data.views.find(v=>v.mode==mode).id;lines()}};
+$('chips').onclick=e=>{const b=e.target.closest('button');if(b){cur=b.dataset.v;lines()}};
+$('cut').oninput=e=>{const v=+e.target.value;plane.constant=v?100-v*1.6:1e4;dirty=true};
+$('mag').onchange=lines;$('dots').onchange=()=>dirty=true;$('reset').onclick=()=>{cam={...start};$('cut').value=0;plane.constant=1e4;dirty=true};
+fetch('scene.json').then(r=>r.json()).then(j=>{data=j;scene=new T.Scene();camera=new T.PerspectiveCamera(28,1,5,4000);camera.up.set(0,0,1);
+ ren=new T.WebGLRenderer({antialias:true,alpha:true});ren.setPixelRatio(Math.min(2,devicePixelRatio));ren.localClippingEnabled=true;stage.append(ren.domElement);
+ scene.add(new T.AmbientLight(0xffffff,.75));const s=new T.DirectionalLight(0xffffff,.5);s.position.set(200,-300,400);scene.add(s);
+ for(const k in POS){const e=document.createElement('div');e.className='tag';stage.append(e);tags[k]=e}
+ build();lines();size();new ResizeObserver(size).observe(stage);requestAnimationFrame(frame);
+ const re=()=>{build();lines()};new MutationObserver(re).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});matchMedia('(prefers-color-scheme:dark)').addEventListener('change',re)
+}).catch(e=>{$('lead').textContent='The 3D view could not start in this browser. '+e.message});
+}</script></body></html>

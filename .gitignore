@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+.pytest_cache/
+.venv/
+# results and solver files (keep real models out of the repo)
+*.pkl
+*.vtk
+*.op2
+*.nas
+*.bdf
+*.dat
+/examples/*.png
+/examples/*.json

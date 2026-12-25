@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loadpath"
+version = "0.1.0"
+description = "Load paths in nonlinear finite element models with contact"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy>=1.12", "matplotlib", "pyvista"]
+
+[project.optional-dependencies]
+fast = ["pypardiso", "pyamg"]
+examples = ["pypardiso", "gmsh"]
+test = ["pytest"]
+
+[tool.setuptools]
+py-modules = ["forceflow", "flowlines", "forceflow_view", "loadpath_tools"]
