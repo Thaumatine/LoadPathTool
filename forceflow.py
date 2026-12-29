@@ -243,6 +243,17 @@ class ForceFlow:
             i = np.flatnonzero(np.any(x != 0, axis=1)); self._dict.pop(name, None); self._rows[name] = (m.nid[i], x[i])
         return B.sum(0)
 
+    def inertia_load(self):
+        """For a vibration mode: take what is missing in the balance of each node as its inertia
+        force and put it in `body`. Returns the resultant, equal and opposite to the reactions.
+
+        Give the element forces of ONE mode as gpf, its SPC forces as reactions, and its contact
+        and MPC/RBE forces as links. Anything left out would be taken for inertia as well. A
+        mode has no real amplitude: ff.scaled(100 / np.linalg.norm(resultant)) gives percent."""
+        r = self._residual(); size = np.linalg.norm(r, axis=1); i = np.flatnonzero(size > 1e-9 * size.max(initial=0)); n, F = self.rows("body")
+        self._dict.pop("body", None); self._rows["body"] = _merge([np.concatenate([n, self.mesh.nid[i]]) if len(F) else self.mesh.nid[i]], np.vstack([F, -r[i]]))
+        return self.rows("body")[1].sum(0)
+
     # ---------- load steps and sections ----------
     def _new(self, xyz=None, elements=None):
         out = ForceFlow(self._xyz if xyz is None else xyz, self._elements if elements is None else elements, ())

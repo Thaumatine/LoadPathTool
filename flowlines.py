@@ -135,9 +135,17 @@ class FlowField:
             h = np.bincount(f, minlength=len(fo))[f] / count[f]; top = np.zeros(nn); np.maximum.at(top, p, h); k = h > top[p] - 1e-9; f, p = f[k], p[k]
             tot = np.bincount(p, area[f], nn); self.q[fo] -= np.bincount(f, area[f] / tot[p] * val[p], len(fo)); self.kind[fo[f]] = kind; self.group[fo[f]] = g
             self.lost += np.abs(val[act & (tot == 0)]).sum()
-        for name, kind in (("app", LOAD), ("spc", SUPPORT)): n, f = ff.nodal(name); k = np.any(f != 0, axis=1); spread(n[k], f[k] @ self.d, kind)
-        g, n, f = ff.rows("link"); k = np.any(f != 0, axis=1); g, n, f = g[k], m.node(n[k]), f[k] @ self.d; names, g = np.unique(g, return_inverse=True); g = g.ravel()
-        for i in range(len(names)): spread(n[g == i], f[g == i], LINK, i)
+        solid, held = np.zeros(nn, bool), np.zeros(nn, bool)      # a load, mass or support may sit on the free node of an RBE
+        for typ, _, c in m.groups:
+            if typ in FACES: solid[c] = True
+        g, rn, rf = ff.rows("link"); k = np.any(rf != 0, axis=1); g, rn, rf = g[k], m.node(rn[k]), rf[k] @ self.d; names, g = np.unique(g, return_inverse=True); g = g.ravel()
+        for name, kind in (("app", LOAD), ("spc", SUPPORT), ("body", INSIDE)):
+            n, f = ff.nodal(name); k = np.any(f != 0, axis=1); n, f = n[k], f[k] @ self.d; k = solid[n]
+            if kind != INSIDE: spread(n[k], f[k], kind)
+            if kind == SUPPORT: held[n[~k]] = True
+            self.lost += np.abs(f[~k & ~np.isin(n, rn)]).sum()
+        for i in range(len(names)):                               # forces from such a node enter where the RBE holds the solid
+            n, f = rn[g == i], rf[g == i]; k = solid[n]; spread(n[k], f[k], LINK if k.all() else SUPPORT if held[n].any() else LOAD, i if k.all() else -1)
         self.src = np.zeros(len(self.T)); n, f = ff.nodal("body")
         if len(n):                                                # to the elements around the node, by volume
             val, w, e = np.zeros(nn), np.zeros(nn), np.zeros(len(m.eid)); val[n] = f @ self.d; G = [g for g in m.groups if g[0] in FACES]

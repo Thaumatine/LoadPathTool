@@ -19,7 +19,7 @@ crosses a free surface. Each line then carries a fixed force and ends at a suppo
 
 | File | What it does |
 |---|---|
-| `forceflow.py` | Nodal forces, balance check, section forces, load-step difference |
+| `forceflow.py` | Nodal forces, balance check, section forces, load-step difference, mass and inertia loads |
 | `branches.py` | Finds the branches by itself, with the exact force and moment in each |
 | `flowlines.py` | Balanced flow field and line tracing |
 | `forceflow_view.py` | 3D views in PyVista |
@@ -54,7 +54,7 @@ What each input must hold (see the `ForceFlow` docstring for the layout):
 
 - forces acting **on** the node, in the basic coordinate system, all from the same load step
 - `gpf`: only the element rows of GPFORCE, including midside nodes
-- `links`: contact and MPC/RBE forces, with **both** sides of each pair
+- `links`: contact and MPC/RBE forces, with **both** sides of each pair. A load, mass or support may sit on the free node of an RBE; the lines then start or end where the RBE holds the solid
 - deformed coordinates if displacements are large
 
 ## Branches
@@ -71,6 +71,28 @@ preload, use `branches(loaded.minus(preloaded))`: contact and bolt then show up 
 A mass load starts everywhere inside the material, not on a surface. OLOAD does not tell the two
 apart, so call `mass_load()` first. It checks that most nodes really carry density x acceleration
 and warns if they do not. Lines then start inside the material as well, in proportion to the mass.
+
+## Vibration modes
+
+A mode shape is a static state whose only load is inertia, so one mode of a normal modes run works
+like any other result. Pass its GPFORCE, SPC forces, and contact and MPC/RBE forces, then call
+`inertia_load()`. It takes what is missing in the balance of each node as inertia, so no mass matrix is needed.
+
+```python
+mode = ForceFlow(xyz, elements, gpf, (), reactions, links)     # all from the same mode
+R = mode.inertia_load()                                        # resultant, to compare with the reactions
+mode = mode.scaled(100 / np.linalg.norm(R))                    # a mode has no real amplitude: use percent
+b = branches(mode); print(b)
+view(mode, b.d)                                                # or branches=b to colour by branch
+```
+
+- Leave nothing out: a missing contact or RBE force would be taken for inertia, and `check()` cannot see it.
+- Shares can exceed 100 % or be negative. A mass above or beside the joint also gives a moment, which one side pulls and the other pushes.
+- Some lines run from mass to mass, where parts move in opposite directions. Free-free modes have only such lines and no branches.
+- Use one mode, or one phase angle of a frequency response, at a time. SRSS or CQC results do not balance.
+- For newtons under a base shake, scale the resultant to effective mass x acceleration x amplification.
+- To raise a frequency, look at element strain energy (ESE) as well. A region with 20 % of the energy that gets 10 % stiffer raises it by about 1 %, before added mass. The lines show why the region matters.
+- A normal modes run is linear, so contact is frozen in one state, for example after bolt preload.
 
 ## Large models
 

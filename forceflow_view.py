@@ -108,13 +108,13 @@ def view(ff, direction, n=100, seed_elements=None, cut=None, color_by="flux", ra
         if by: p.add_mesh(tube, color=hue.get(k, "#8a8984"), ambient=.4, diffuse=.7)
         else:
             p.add_mesh(tube, scalars=NAME, cmap=BLUES, clim=clim, ambient=.45, diffuse=.6,
-                       scalar_bar_args=dict(title=NAME + " " * p.renderers.active_index, color="#0b0b0b", vertical=False, n_labels=4, fmt="%.0f",
+                       scalar_bar_args=dict(title=NAME + " " * p.renderers.active_index, color="#0b0b0b", vertical=False, n_labels=4, fmt="%.2g" if clim and clim[1] < 10 else "%.0f",
                                             position_x=.25, position_y=.03, width=.5, height=.07, title_font_size=24, label_font_size=22))
     if branches:
         tag = lambda r: f"{100 * r['share']:.0f} %" if np.isfinite(r["share"]) else f"{np.linalg.norm(r['force']):.3g} N"
         p.add_point_labels(np.array([r["centre"] for r in branches.rows]), [tag(r) for r in branches.rows], font_size=26, text_color="#0b0b0b", shape_color="#fcfcfb",
                            shape_opacity=.85, show_points=False, always_visible=True)
-    note = f"each line = {w:.0f} N" if np.isfinite(w) else "closed loops: route only, not amount"
+    note = f"each line = {w:.3g} N" if np.isfinite(w) else "closed loops: route only, not amount"
     p.add_text("\n".join(x for x in (title, note) if x), font_size=14, color="#0b0b0b", position="upper_left")
     p.camera_position = camera or "iso"
     if plotter is None: p.show(screenshot=screenshot) if screenshot else p.show()
