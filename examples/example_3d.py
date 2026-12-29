@@ -55,7 +55,8 @@ IDS = {p: [e for e, v in els.items() if v[2] == p] for p in (1, *PADS)}
 
 
 class Model:
-    def __init__(self, gap=GAP, skip=(), scale=None):
+    def __init__(self, gap=GAP, skip=(), scale=None, extra=None):
+        """extra = {node: force} acts together with the load on top, e.g. own weight."""
         self.els = {e: v for e, v in els.items() if e not in set(skip)}
         I, J, V, self.KE = [], [], [], {}
         for e, (t, nn, p) in self.els.items():
@@ -68,6 +69,7 @@ class Model:
         t3 = np.repeat(self.tied, 3); self.Gt, Gc = G[t3], G[~t3]
         self.F1 = np.zeros(N)
         for n in top: self.F1[3*n-3:3*n] = FULL/len(top)
+        for n, f in (extra or {}).items(): self.F1[3*n-3:3*n] += f
         free = np.setdiff1d(np.flatnonzero(self.K.diagonal() > 0), (3*np.array(fix)[:, None]-3+np.arange(3)).ravel())
         self.free = free; K0 = (self.K+KN*self.Gt.T@self.Gt).tocsr()[free][:, free]
         self.U = np.zeros((N, Gc.shape[0]+1))
@@ -97,7 +99,7 @@ class Model:
         links = [x for (g, a, b), ti in zip(con, t) if ti.any() for x in ((g, b, *ti), (g, a, *(-ti)))]
         R = self.K@u-self.F1*s
         for _, m, *f in links: R[3*m-3:3*m] -= f
-        return ForceFlow(xyz, self.els, gpf, [(m, *(FULL*s/len(top))) for m in top], [(m, *R[3*m-3:3*m]) for m in fix], links)
+        return ForceFlow(xyz, self.els, gpf, [(i+1, *f) for i, f in enumerate(self.F1.reshape(-1, 3)*s) if f.any()], [(m, *R[3*m-3:3*m]) for m in fix], links)
 
 
 def contact_state(model):

@@ -8,14 +8,122 @@ displacement, pass deformed coordinates.
 For a unit direction d, q = f.d is treated as a flow. It is conserved at every
 node, element and connector, so it can be followed from load to support.
 Moments (shell/beam rotations) are not traced.
+
+Everything here is post-processing of a finished solution: no stiffness matrix and
+no further solver run. Large tables are read in blocks, so they may be numpy
+memmaps that never fit in memory at once.
 """
 from collections import defaultdict
 import heapq
+import warnings
 import numpy as np
+
+KEYS = dict(gpf=2, app=1, spc=1, link=2, body=1)          # number of id columns per table
+BLOCK = 4_000_000                                         # rows handled at a time
+CORNERS = {"CTETRA": 4, "CPENTA": 6, "CHEXA": 8}
+
+
+def blocks(n, size=BLOCK): return (slice(i, min(i + size, n)) for i in range(0, n, size))
+
+
+def add_up(k, F, n):
+    """Sum the rows of F that share an index k: (n, columns)."""
+    out = np.zeros((n, F.shape[1]))
+    for s in blocks(len(k)):
+        for i in range(F.shape[1]): out[:, i] += np.bincount(k[s], F[s, i], n)
+    return out
+
+
+def _is_arrays(t, n): return isinstance(t, tuple) and len(t) == n and all(isinstance(a, np.ndarray) for a in t)
+
+
+def _table(rows, nk):
+    """Id columns and an (n, 3) force array, from rows or from a tuple of arrays."""
+    if _is_arrays(rows, nk + 1): return (*rows[:nk], rows[nk])
+    rows = list(rows)
+    return (*(np.array([r[i] for r in rows]) for i in range(nk)), np.array([r[nk:nk + 3] for r in rows], float).reshape(-1, 3))
+
+
+def _merge(ids, F):
+    """Add up rows with the same ids."""
+    code = np.zeros(len(F), np.int64)
+    for a in ids: u, k = np.unique(a, return_inverse=True); code = code * len(u) + k.ravel()
+    _, first, k = np.unique(code, return_index=True, return_inverse=True)
+    return (*(a[first] for a in ids), add_up(k.ravel(), F, len(first)))
+
+
+class Ids:
+    """Turns node or element numbers into row numbers."""
+    def __init__(self, ids, name):
+        self.ids, self.name = ids, name; self.table = self.order = None
+        if ids.dtype.kind in "iu" and len(ids) and ids.min() >= 0 and ids.max() < 4 * len(ids) + 10_000_000:
+            self.table = np.full(int(ids.max()) + 1, -1, np.int32); self.table[ids] = np.arange(len(ids), dtype=np.int32)
+        else: self.order = np.argsort(ids)
+
+    def __call__(self, x):
+        x = np.asarray(x)
+        if not len(x): return np.zeros(0, np.int32)
+        if self.table is not None: ok = (x >= 0) & (x < len(self.table)); k = self.table[np.where(ok, x, 0)]; ok &= k >= 0
+        else: k = self.order[np.searchsorted(self.ids, x, sorter=self.order).clip(0, len(self.ids) - 1)].astype(np.int32); ok = self.ids[k] == x
+        if not ok.all(): raise KeyError(f"{self.name} {x[~ok][0]} has forces but is not in the mesh ({(~ok).sum()} such rows). "
+                                        "GPFORCE rows without an element (APP-LOAD, F-OF-SPC, F-OF-MPC, TOTALS) must be left out")
+        return k
+
+
+class Mesh:
+    """nid, X (nodes); eid, part (elements); groups = [(type, element rows, node rows)]."""
+    def __init__(self, xyz, elements):
+        if _is_arrays(xyz, 2): self.nid, self.X = xyz[0], np.asarray(xyz[1], float)
+        else: self.nid, self.X = np.array(list(xyz)), np.array(list(xyz.values()), float).reshape(-1, 3)
+        self.node = Ids(self.nid, "Node")
+        if isinstance(elements, dict):
+            by = defaultdict(lambda: ([], []))
+            for i, (typ, nn, _) in enumerate(elements.values()): a, b = by[typ, len(nn)]; a.append(i); b.append(nn)
+            self.eid, self.part = np.array(list(elements)), np.array([v[2] for v in elements.values()])
+            self.groups = [(typ, np.array(a), self.node(np.array(b).ravel()).reshape(len(a), -1)) for (typ, _), (a, b) in by.items()]
+        else:
+            n = np.cumsum([0] + [len(b[1]) for b in elements]); self.eid = np.concatenate([b[1] for b in elements])
+            self.part = np.concatenate([np.broadcast_to(b[3], len(b[1])) for b in elements])
+            self.groups = [(b[0], np.arange(i, j, dtype=np.int32), self.node(b[2].ravel()).reshape(j - i, -1)) for b, i, j in zip(elements, n, n[1:])]
+        self.elem = Ids(self.eid, "Element"); self._cen = self._V = self.tets = None
+
+    @property
+    def cen(self):
+        if self._cen is None:
+            self._cen = np.zeros((len(self.eid), 3))
+            for _, i, c in self.groups:
+                for s in blocks(len(i), BLOCK // 8): self._cen[i[s]] = self.X[c[s]].mean(1)
+        return self._cen
+
+    @property
+    def V(self):
+        """Volumes of solid elements from corner nodes (curved edges ignored), else 0."""
+        if self._V is None:
+            tets = {"CTETRA": [(0, 1, 2, 3)], "CPENTA": [(0, 1, 2, 3), (1, 2, 3, 4), (2, 3, 4, 5)],
+                    "CHEXA": [(0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6), (0, 4, 5, 6), (0, 5, 1, 6)]}
+            self._V = np.zeros(len(self.eid))
+            for typ, i, c in self.groups:
+                for t in tets.get(typ, ()):
+                    for s in blocks(len(i), BLOCK // 8):
+                        P = self.X[c[s][:, t]]; self._V[i[s]] += np.abs(np.einsum("ij,ij->i", P[:, 1] - P[:, 0], np.cross(P[:, 2] - P[:, 0], P[:, 3] - P[:, 0]))) / 6
+        return self._V
+
+
+def _lazy(name):
+    """A table as a {ids: force} dict, built when first asked for; from then on the dict counts."""
+    def get(self):
+        if name not in self._dict:
+            *ids, F = self._rows.pop(name); d = defaultdict(lambda: np.zeros(3)); ids = [a.tolist() for a in ids]
+            for k, f in zip(ids[0] if len(ids) == 1 else zip(*ids), np.asarray(F, float)): d[k] = d[k] + f if k in d else f.copy()
+            self._dict[name] = d
+        return self._dict[name]
+    return property(get)
 
 
 class ForceFlow:
-    def __init__(self, xyz, elements, gpf, applied=(), reactions=(), links=()):
+    gpf, app, spc, link, body = (_lazy(k) for k in KEYS)
+
+    def __init__(self, xyz, elements, gpf, applied=(), reactions=(), links=(), body=()):
         """
         xyz       {node: (x, y, z)}
         elements  {eid: (type, [nodes], property_id)}
@@ -24,37 +132,72 @@ class ForceFlow:
         reactions iterable of (node, fx, fy, fz)         SPCFORCES
         links     iterable of (group, node, fx, fy, fz)  contact pair or MPC/RBE;
                   a group must hold BOTH sides, so that it sums to zero
+        body      iterable of (node, fx, fy, fz)         gravity or g-load, if you have it apart
+                  from OLOAD; otherwise leave it in `applied` and call mass_load()
+
+        Large models: pass numpy arrays instead, which are used as they are:
+        xyz = (ids, coordinates), elements = [(type, eids, connectivity, property ids), ...],
+        every force table = (ids..., forces), e.g. gpf = (nodes, eids, forces).
         """
-        self.xyz = {n: np.asarray(x, float) for n, x in xyz.items()}
-        self.elements = elements
-        zero = lambda: np.zeros(3)
-        self.gpf, self.app = defaultdict(zero), defaultdict(zero)
-        self.spc, self.link = defaultdict(zero), defaultdict(zero)
-        for n, e, *f in gpf: self.gpf[n, e] += f
-        for n, *f in applied: self.app[n] += f
-        for n, *f in reactions: self.spc[n] += f
-        for g, n, *f in links: self.link[g, n] += f
+        self._xyz, self._elements, self._mesh = xyz, elements, None; self._dict = {}
+        self._rows = {k: _table(r, KEYS[k]) for k, r in zip(KEYS, (gpf, applied, reactions, links, body))}
+
+    # ---------- data ----------
+    @property
+    def xyz(self):
+        if not isinstance(self._xyz, dict): self._xyz = dict(zip(self._xyz[0].tolist(), np.asarray(self._xyz[1], float)))
+        return self._xyz
+
+    @property
+    def elements(self):
+        if not isinstance(self._elements, dict):
+            self._elements = {e: (t, c, p) for t, E, C, P in self._elements for e, c, p in zip(E.tolist(), C.tolist(), np.broadcast_to(P, len(E)).tolist())}
+        return self._elements
+
+    @property
+    def mesh(self):
+        if self._mesh is None: self._mesh = Mesh(self._xyz, self._elements)
+        return self._mesh
+
+    def rows(self, name):
+        """A force table as arrays: (ids..., forces)."""
+        if name not in self._dict: return self._rows[name]
+        d = self._dict[name]; nk = KEYS[name]; k = list(d)
+        return (*((np.array(k),) if nk == 1 else (np.array([x[i] for x in k]) for i in range(nk))), np.array(list(d.values()), float).reshape(-1, 3))
+
+    def gpf_blocks(self):
+        """GPFORCE in blocks: (node rows, element rows, forces)."""
+        n, e, F = self.rows("gpf"); m = self.mesh
+        for s in blocks(len(F)): yield m.node(n[s]), m.elem(e[s]), np.asarray(F[s], float)
+
+    def nodal(self, name):
+        """app, spc or body summed per node: (node rows, forces)."""
+        n, F = self.rows(name); k, i = np.unique(self.mesh.node(n), return_inverse=True)
+        return k, add_up(i.ravel(), F, len(k))
+
+    def load(self):
+        """Resultant of the applied and mass loads."""
+        return sum((np.asarray(self.rows(k)[-1], float).sum(0) for k in ("app", "body")), np.zeros(3))
 
     # ---------- checks ----------
-    def node_residual(self):
-        r = defaultdict(lambda: np.zeros(3))
-        for (n, _), f in self.gpf.items(): r[n] += f
-        for (_, n), f in self.link.items(): r[n] += f
-        for src in (self.app, self.spc):
-            for n, f in src.items(): r[n] += f
-        return dict(r)
+    def _residual(self):
+        r = np.zeros((len(self.mesh.nid), 3))
+        for n, _, F in self.gpf_blocks(): r += add_up(n, F, len(r))
+        for name in ("app", "spc", "link", "body"): t = self.rows(name); r += add_up(self.mesh.node(t[-2]), t[-1], len(r))
+        return r
+
+    def node_residual(self): return dict(zip(self.mesh.nid.tolist(), self._residual()))
 
     def check(self):
-        """Largest imbalance of nodes, elements and links, relative to the load."""
-        el, gr = defaultdict(lambda: np.zeros(3)), defaultdict(lambda: np.zeros(3))
-        for (_, e), f in self.gpf.items(): el[e] += f
-        for (g, _), f in self.link.items(): gr[g] += f
-        ref = max(sum(np.linalg.norm(f) for f in self.app.values()),
-                  sum(np.linalg.norm(f) for f in self.spc.values()), 1e-300)
-        out = {}
-        for name, d in (("node", self.node_residual()), ("element", el), ("link", gr)):
-            k = max(d, key=lambda i: np.linalg.norm(d[i]), default=None)
-            out[name] = (k, float(np.linalg.norm(d[k]) / ref) if k is not None else 0.0)
+        """Largest imbalance of nodes, elements and links, relative to the load or, if that
+        is larger, to the force through the most loaded element. The latter matters for
+        self-balancing states (thermal, preload), where load and reactions can be zero."""
+        m = self.mesh; norm = lambda a: np.linalg.norm(np.asarray(a, float), axis=1); el = np.zeros((len(m.eid), 3)); inner = np.zeros(len(m.eid))
+        for _, e, F in self.gpf_blocks(): el += add_up(e, F, len(el)); inner += np.bincount(e, norm(F) / 2, len(el))
+        g, _, L = self.rows("link"); names, g = np.unique(g, return_inverse=True)
+        ref = max(*(norm(self.rows(k)[-1]).sum() for k in ("app", "spc", "body")), inner.max(initial=0), 1e-300); out = {}
+        for name, ids, d in (("node", m.nid, self._residual()), ("element", m.eid, el), ("link", names, add_up(g.ravel(), L, len(names)))):
+            k = int(np.argmax(norm(d))) if len(d) else None; out[name] = (ids[k].item(), float(norm(d[k:k + 1])[0] / ref)) if k is not None else (None, 0.)
         return out
 
     def links_from_residual(self, node_group):
@@ -69,12 +212,47 @@ class ForceFlow:
         return {g: sum((f for (h, n), f in self.link.items() if h == g and n in s),
                        np.zeros(3)) for g, s in side_nodes.items()}
 
+    # ---------- mass loads ----------
+    def mass_load(self, density, acceleration):
+        """Move gravity or a g-load from the applied loads to `body`; returns its resultant.
+
+        OLOAD lists mass loads and surface loads together, but a mass load starts inside the
+        material, and so must its flow lines. density = {property_id: mass per volume} or one
+        number, in units consistent with the forces (t/mm3 with N and mm/s2); acceleration =
+        the way the mass is pushed, e.g. (0, 0, -9810)."""
+        m = self.mesh; V = m.V; a = np.asarray(acceleration, float); n = len(m.nid); best = None
+        if isinstance(density, dict): u, k = np.unique(m.part, return_inverse=True); mass = np.array([density.get(p, 0.) for p in u.tolist()])[k.ravel()] * V
+        else: mass = float(density) * V
+        i, F = self.nodal("app"); A = np.zeros((n, 3)); A[i] = F
+        for corner in (-1 / 20, 1 / 10, 1 / 36):                      # CTETRA10: consistent, equal and lumped mass
+            w = np.zeros(n)
+            for typ, e, c in m.groups:
+                nc, k = CORNERS.get(typ), c.shape[1]
+                if nc is None: continue
+                s = np.full(k, 1 / k)
+                if (typ, k) == ("CTETRA", 10): s[:4], s[4:] = corner, (1 - 4 * corner) / 6
+                for j in range(k): w += np.bincount(c[:, j], mass[e] * s[j], n)
+            B = w[:, None] * a; size = np.linalg.norm(B, axis=1); fit = (size > 0) & (np.linalg.norm(A - B, axis=1) < .02 * size)
+            if best is None or fit.sum() > best[0].sum(): best = fit, B, size > 0
+        fit, B, has = best
+        if fit.sum() < .5 * has.sum():
+            warnings.warn(f"Only {100 * fit.sum() / max(has.sum(), 1):.0f} % of the nodes carry a load equal to density x acceleration: check units, "
+                          "density and sign, or pass the mass load as body=")
+        B[fit] = A[fit]; A -= B                                       # exact balance where only mass acts
+        for name, x in (("app", A), ("body", B)):
+            i = np.flatnonzero(np.any(x != 0, axis=1)); self._dict.pop(name, None); self._rows[name] = (m.nid[i], x[i])
+        return B.sum(0)
+
     # ---------- load steps and sections ----------
+    def _new(self, xyz=None, elements=None):
+        out = ForceFlow(self._xyz if xyz is None else xyz, self._elements if elements is None else elements, ())
+        if xyz is None and elements is None: out._mesh = self.mesh
+        return out
+
     def scaled(self, a):
         """The same force pattern with every force multiplied by a."""
-        out = ForceFlow(self.xyz, self.elements, ())
-        for name in ("gpf", "app", "spc", "link"):
-            getattr(out, name).update({k: a * f for k, f in getattr(self, name).items()})
+        out = self._new()
+        for name in KEYS: *ids, F = self.rows(name); out._rows[name] = (*ids, a * F)
         return out
 
     def minus(self, base):
@@ -83,14 +261,18 @@ class ForceFlow:
         displacements between the two states should be small. Elements that exist in
         only one of the two (a rib added or removed) are allowed, provided the rest
         of the mesh keeps its node and element numbers."""
-        for e in set(self.elements) & set(base.elements):
-            if list(self.elements[e][1]) != list(base.elements[e][1]):
-                raise ValueError(f"Element {e} has different nodes in the two models: remeshed designs cannot be subtracted")
-        out = ForceFlow({**base.xyz, **self.xyz}, {**base.elements, **self.elements}, ())
-        for name in ("gpf", "app", "spc", "link"):
-            a, b, c = getattr(self, name), getattr(base, name), getattr(out, name)
-            for k in set(a) | set(b):
-                c[k] = a.get(k, np.zeros(3)) - b.get(k, np.zeros(3))
+        if self.mesh is base.mesh or self._elements is base._elements or (np.array_equal(self.mesh.nid, base.mesh.nid) and np.array_equal(self.mesh.eid, base.mesh.eid) and len(self.mesh.groups) == len(base.mesh.groups)
+                and all(np.array_equal(a[2], b[2]) for a, b in zip(self.mesh.groups, base.mesh.groups))): out = self._new()
+        else:
+            for e in self.elements.keys() & base.elements.keys():
+                if list(self.elements[e][1]) != list(base.elements[e][1]):
+                    raise ValueError(f"Element {e} has different nodes in the two models: remeshed designs cannot be subtracted")
+            out = self._new({**base.xyz, **self.xyz}, {**base.elements, **self.elements})
+        for name in KEYS:
+            (*i, F), (*j, G) = self.rows(name), base.rows(name)
+            if not len(G): out._rows[name] = (*i, F)
+            elif len(F) == len(G) and all(np.array_equal(a, b) for a, b in zip(i, j)): out._rows[name] = (*i, F - G)      # same table layout in both steps
+            else: out._rows[name] = _merge([np.concatenate(x) if len(F) else x[1] for x in zip(i, j)], np.vstack([F, -G]))
         return out
 
     def section(self, point, normal, elements=None):
@@ -101,21 +283,17 @@ class ForceFlow:
         tension. moment is about `point`. Parts that only touch at the plane share
         no nodes, so use link_resultants there. Put cuts away from applied loads,
         supports and contact, which must not act on the cut nodes."""
-        p = np.asarray(point, float); m = np.asarray(normal, float); m = m / np.linalg.norm(m)
-        side = {}
-        for e in (self.elements if elements is None else elements):
-            c = np.mean([self.xyz[n] for n in self.elements[e][1]], axis=0)
-            side[e] = (c - p) @ m > 0
-        plus = {n for e, s in side.items() if s for n in self.elements[e][1]}
-        cut = plus & {n for e, s in side.items() if not s for n in self.elements[e][1]}
-        if not cut: raise ValueError("The plane does not cut the selected elements")
-        F, M = np.zeros(3), np.zeros(3)
-        for (n, e), f in self.gpf.items():
-            if n in cut and side.get(e):
-                F += f; M += np.cross(self.xyz[n] - p, f)
-        ax = float(F @ m)
-        return dict(force=F, moment=M, axial=ax,
-                    shear=float(np.linalg.norm(F - ax * m)), nodes=len(cut))
+        p = np.asarray(point, float); d = np.asarray(normal, float); d = d / np.linalg.norm(d); m = self.mesh
+        use = np.ones(len(m.eid), bool)
+        if elements is not None: use[:] = False; use[m.elem(np.array(list(elements)))] = True
+        plus = (m.cen - p) @ d > 0; hi, lo = np.zeros(len(m.nid), bool), np.zeros(len(m.nid), bool)
+        for _, i, c in m.groups: hi[c[use[i] & plus[i]]] = True; lo[c[use[i] & ~plus[i]]] = True
+        cut = hi & lo; F, M = np.zeros(3), np.zeros(3)
+        if not cut.any(): raise ValueError("The plane does not cut the selected elements")
+        for n, e, f in self.gpf_blocks():
+            k = np.flatnonzero(cut[n]); k = k[use[e[k]] & plus[e[k]]]; F += f[k].sum(0); M += np.cross(m.X[n[k]] - p, f[k]).sum(0)
+        ax = float(F @ d)
+        return dict(force=F, moment=M, axial=ax, shear=float(np.linalg.norm(F - ax * d)), nodes=int(cut.sum()))
 
     # ---------- flow graph ----------
     def flow(self, direction, tol=1e-9):
@@ -126,7 +304,8 @@ class ForceFlow:
             if q > 0: E[u, v] += q
             elif q < 0: E[v, u] -= q
         for (n, e), f in self.gpf.items(): add(("e", e), ("n", n), f @ d)
-        for n, f in self.app.items(): add("LOAD", ("n", n), f @ d)
+        for src in (self.app, self.body):
+            for n, f in src.items(): add("LOAD", ("n", n), f @ d)
         for n, f in self.spc.items(): add("SUPPORT", ("n", n), f @ d)
         groups = defaultdict(list)
         for (g, n), f in self.link.items(): groups[g].append((n, f @ d))
@@ -191,25 +370,17 @@ class ForceFlow:
     def element_vectors(self, direction):
         """Volume-integrated flow vector per element (force x length).
         Divide by element volume for a flux in stress units."""
-        d = np.asarray(direction, float); d = d / np.linalg.norm(d)
-        J = defaultdict(lambda: np.zeros(3))
-        for (n, e), f in self.gpf.items():
-            c = np.mean([self.xyz[m] for m in self.elements[e][1]], axis=0)
-            J[e] += (self.xyz[n] - c) * (f @ d)
-        return dict(J)
+        return dict(zip(self.mesh.eid.tolist(), self._element_vectors(direction)))
+
+    def _element_vectors(self, direction):
+        d = np.asarray(direction, float); d = d / np.linalg.norm(d); m = self.mesh; J = np.zeros((len(m.eid), 3))
+        for n, e, f in self.gpf_blocks(): J += add_up(e, (m.X[n] - m.cen[e]) * (f @ d)[:, None], len(J))
+        return J
 
     def volumes(self):
-        """Volumes of solid elements from corner nodes (curved edges ignored)."""
-        tets = {"CTETRA": [(0, 1, 2, 3)], "CPENTA": [(0, 1, 2, 3), (1, 2, 3, 4), (2, 3, 4, 5)],
-                "CHEXA": [(0, 1, 2, 6), (0, 2, 3, 6), (0, 3, 7, 6), (0, 7, 4, 6),
-                          (0, 4, 5, 6), (0, 5, 1, 6)]}
-        out = {}
-        for e, (typ, nn, _) in self.elements.items():
-            if typ in tets:
-                X = [self.xyz[n] for n in nn]
-                out[e] = sum(abs(np.dot(X[b] - X[a], np.cross(X[c] - X[a], X[d] - X[a]))) / 6
-                             for a, b, c, d in tets[typ])
-        return out
+        """{element: volume} of the solid elements."""
+        m = self.mesh; solid = np.concatenate([i for t, i, _ in m.groups if t in CORNERS] or [np.zeros(0, int)])
+        return dict(zip(m.eid[solid].tolist(), m.V[solid].tolist()))
 
     def flux(self, direction, volumes=None):
         """Flux J/V in stress units: ({element: vector}, {node: volume-weighted mean}).

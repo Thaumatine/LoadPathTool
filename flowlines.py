@@ -13,137 +13,182 @@ from collections import defaultdict
 import warnings
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import splu, cg
 from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import splu
 from scipy.spatial import cKDTree
+from forceflow import CORNERS, add_up, blocks
 
 FACES = {"CTETRA": [(1, 2, 3), (0, 3, 2), (0, 1, 3), (0, 2, 1)],
          "CPENTA": [(0, 2, 1), (3, 4, 5), (0, 1, 4, 3), (1, 2, 5, 4), (2, 0, 3, 5)],
          "CHEXA": [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]}
-CORNERS = {"CTETRA": 4, "CPENTA": 6, "CHEXA": 8}
 MIDS = {("CTETRA", 10): [(0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3)],
         ("CPENTA", 15): [(0, 1), (1, 2), (2, 0), (0, 3), (1, 4), (2, 5), (3, 4), (4, 5), (5, 3)],
         ("CHEXA", 20): [(0, 1), (1, 2), (2, 3), (3, 0), (0, 4), (1, 5), (2, 6), (3, 7), (4, 5), (5, 6), (6, 7), (7, 4)]}
-FREE, LOAD, SUPPORT, LINK = 0, 1, 2, 3
+OPP = np.array(FACES["CTETRA"])                           # face k of a tet lies opposite its vertex k
+FREE, LOAD, SUPPORT, LINK, INSIDE, LOOP = 0, 1, 2, 3, 7, 9
+
+
+class Tets:
+    """Conforming tetrahedra of the solid elements (hexa and penta elements are split).
+
+    X, T  points and corner rows;  row = element row of each tet;  V = volume
+    nbr   face k of tet t is number 4 t + k; nbr is the same face seen from the other side, or -1"""
+    def __init__(self, m):
+        X, T, row = [m.X], [], []; nx = len(m.X)
+        for typ, i, c in m.groups:
+            if typ not in FACES: continue
+            if typ == "CTETRA": T.append(c[:, :4].astype(np.int32)); row.append(i.astype(np.int32)); continue
+            X.append(m.X[c[:, :CORNERS[typ]]].mean(1)); mid = np.arange(nx, nx + len(i)); nx += len(i)
+            for f in FACES[typ]:
+                f = c[:, f]
+                if f.shape[1] == 4: f = np.take_along_axis(f, (f.argmin(1)[:, None] + np.arange(4)) % 4, 1)      # split from the lowest node: neighbours agree
+                for t in ((0, 1, 2), (0, 2, 3))[:f.shape[1] - 2]: T.append(np.c_[f[:, t], mid].astype(np.int32)); row.append(i.astype(np.int32))
+        if not T: raise ValueError("Flow lines need solid elements (CTETRA, CHEXA, CPENTA)")
+        self.X = X = np.concatenate(X) if len(X) > 1 else X[0]; self.T = T = np.concatenate(T); self.row = np.concatenate(row); nt = len(T); self.V = np.empty(nt); lo, hi = [], []
+        for s in blocks(nt, 500_000):
+            P = X[T[s]]; v = np.einsum("ij,ij->i", np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]), P[:, 3] - P[:, 0]); self.V[s] = np.abs(v) / 6
+            k = np.flatnonzero(v < 0) + s.start; T[k[:, None], [[0, 1]]] = T[k[:, None], [[1, 0]]]; lo.append(P.min((0, 1))); hi.append(P.max((0, 1)))
+        self.size = float(np.linalg.norm(np.max(hi, 0) - np.min(lo, 0)))
+        # two tets share a face when the random numbers of its three nodes add up to the same value
+        R = np.random.default_rng(1).integers(0, 2 ** 63, len(X), np.uint64); key = np.empty((nt, 4), np.uint64)
+        for s in blocks(nt): r = R[T[s]]; key[s] = r.sum(1, keepdims=True) - r
+        key = key.ravel(); o = np.argsort(key); key = key[o]; i = np.flatnonzero(key[1:] == key[:-1]); del key
+        self.nbr = np.full(4 * nt, -1, np.int64 if 4 * nt > 2 ** 31 else np.int32); self.nbr[o[i]] = o[i + 1]; self.nbr[o[i + 1]] = o[i]
+
+    def nodes_of(self, f): f = np.asarray(f); return self.T[(f // 4)[..., None], OPP[f % 4]]
+    def area(self, f): P = self.X[self.nodes_of(f)]; return np.cross(P[..., 1, :] - P[..., 0, :], P[..., 2, :] - P[..., 0, :]) / 2
+
+
+def tets(ff):
+    """The tetrahedra of a model, built once and shared by all directions and load steps."""
+    if ff.mesh.tets is None: ff.mesh.tets = Tets(ff.mesh)
+    return ff.mesh.tets
 
 
 class FlowField:
+    """The flow of the force along `direction`.
+
+    X, T, V, nbr, row   see Tets
+    q      force leaving through each face
+    src    force that starts inside each tet (gravity, g-load)
+    """
     def __init__(self, ff, direction):
-        d = np.asarray(direction, float); d = d / np.linalg.norm(d); self.ff, self.d = ff, d
-        J = ff.element_vectors(direction)
-        ix, X = {}, []
-        def pt(n):
-            if n not in ix: ix[n] = len(X); X.append(ff.xyz[n])
-            return ix[n]
-        tets, own, mids = [], [], {}
-        for e, (typ, nn, _) in ff.elements.items():               # split into conforming tets
-            if typ not in FACES: continue
-            c = [pt(n) for n in nn[:CORNERS[typ]]]
-            for (a, b), n in zip(MIDS.get((typ, len(nn)), []), nn[CORNERS[typ]:]):
-                mids[n] = (min(c[a], c[b]), max(c[a], c[b]))
-            if typ == "CTETRA": tets.append(c); own.append(e); continue
-            X.append(np.mean([X[i] for i in c], axis=0)); m = len(X) - 1
-            for f in FACES[typ]:
-                f = [c[i] for i in f]
-                if len(f) == 4:
-                    k = f.index(min(f)); f = f[k:] + f[:k]; tri = [f[:3], [f[0], f[2], f[3]]]
-                else: tri = [f]
-                for t in tri: tets.append([*t, m]); own.append(e)
-        self.X = X = np.array(X); T = np.array(tets); self.own = np.array(own); nt = len(T)
-        vol6 = np.einsum("ij,ij->i", np.cross(X[T[:, 1]] - X[T[:, 0]], X[T[:, 2]] - X[T[:, 0]]), X[T[:, 3]] - X[T[:, 0]])
-        flip = vol6 < 0; T[flip] = T[flip][:, [1, 0, 2, 3]]; self.T, self.V = T, np.abs(vol6) / 6
-        # faces: face k of a tet lies opposite its vertex k
-        opp = np.array(FACES["CTETRA"]); F = T[:, opp].reshape(-1, 3); S = np.sort(F, axis=1)
-        order = np.lexsort(S.T[::-1]); s = S[order]; same = (s[1:] == s[:-1]).all(1)
-        self.nbr = np.full(4 * nt, -1); i = np.flatnonzero(same)
-        self.nbr[order[i]] = order[i + 1]; self.nbr[order[i + 1]] = order[i]
-        P = X[F]; self.An = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]) / 2
-        area = np.linalg.norm(self.An, axis=1); cen = X[T].mean(1); self.fc = P.mean(1); self.F = F
-        Je = np.array([J.get(e, np.zeros(3)) for e in own])
-        evol = {}
-        for e, v in zip(own, self.V): evol[e] = evol.get(e, 0.) + v
-        Je /= np.array([evol[e] for e in own])[:, None]
-        # boundary flow from nodal forces, spread over the best-matching outer faces
-        q = np.zeros(4 * nt); outer = np.flatnonzero(self.nbr < 0); self.kind = np.zeros(4 * nt, int)
-        self.group = np.full(4 * nt, -1); names = []
-        at, onface = defaultdict(list), {}
-        edge = defaultdict(list)
-        for n, k in mids.items(): edge[k].append(n)
-        inv = {v: k for k, v in ix.items()}
-        for f in outer:
-            a, b, c = F[f]; nodes = [inv.get(a), inv.get(b), inv.get(c)]
-            for k in ((a, b), (b, c), (c, a)): nodes += edge.get((min(k), max(k)), [])
-            onface[f] = nodes
-            for n in nodes: at[n].append(f)
-        lost = 0.
-        def spread(forces, kind, g=-1):
-            nonlocal lost
-            act = {n for n, f in forces.items() if np.linalg.norm(f) > 0}
-            hits = {}
-            for n in act:
-                for f in at.get(n, []): hits[f] = hits.get(f, 0) + 1
-            for n in act:
-                fs = at.get(n, []); v = forces[n] @ d
-                if not fs: lost += abs(v); continue
-                h = np.array([hits[f] / len(onface[f]) for f in fs]); w = np.where(h > h.max() - 1e-9, area[fs], 0)
-                for f, a in zip(fs, w / w.sum()):
-                    if a: q[f] -= a * v; self.kind[f] = kind; self.group[f] = g
-        spread(ff.app, LOAD); spread(ff.spc, SUPPORT)
-        by = defaultdict(dict)
-        for (g, n), f in ff.link.items(): by[g][n] = f
-        for g, fs in by.items(): names.append(g); spread(fs, LINK, len(names) - 1)
-        ref = np.abs(q).sum() / 2
-        if lost > 1e-6 * ref: warnings.warn(f"{lost:.3g} N acts on nodes inside the mesh (body load or preload plane): "
-                                            "it is not in the flow lines")
-        # least-squares correction: one unknown per tet
-        a = np.flatnonzero((self.nbr >= 0) & (np.arange(4 * nt) < self.nbr)); b = self.nbr[a]; ta, tb = a // 4, b // 4
-        q0 = np.einsum("ij,ij->i", (Je[ta] + Je[tb]) / 2, self.An[a])
-        w = area[a] / np.maximum(np.linalg.norm(cen[ta] - cen[tb], axis=1), 1e-12)
-        q[a], q[b] = q0, -q0; r = -q.reshape(-1, 4).sum(1)
-        n_body, self.body = connected_components(sp.csr_matrix((np.ones(len(a)), (ta, tb)), (nt, nt)), False)
-        bal = np.bincount(self.body, r); size = np.bincount(self.body); self.body_error = np.abs(bal).max() / max(ref, 1e-300)
-        r = r - (bal / size)[self.body]
-        L = sp.csr_matrix((np.r_[w, w, -w, -w], (np.r_[ta, tb, ta, tb], np.r_[ta, tb, tb, ta])), (nt, nt))
-        _, first = np.unique(self.body, return_index=True)
-        L = L + sp.csr_matrix((np.full(n_body, w.mean()), (first, first)), (nt, nt))
-        lam = _solve(L, r); dq = w * (lam[ta] - lam[tb]); q[a] += dq; q[b] -= dq
-        self.correction = float(np.sqrt((dq ** 2 / w).sum() / (q0 ** 2 / w).sum()))
-        self.q = q; self.imbalance = float(np.abs(q.reshape(-1, 4).sum(1)).max() / max(ref, 1e-300))
-        self.v = -np.einsum("ij,ijk->ik", q.reshape(-1, 4), X[T]) / (3 * self.V[:, None])
-        self._entry()
+        d = np.asarray(direction, float); d = d / np.linalg.norm(d); self.ff, self.d = ff, d; m = ff.mesh; g = tets(ff)
+        self.X, self.T, self.V, self.nbr, self.row, self.size, self.nodes_of, self._area = g.X, g.T, g.V, g.nbr, g.row, g.size, g.nodes_of, g.area; X, T, nt = g.X, g.T, len(g.T)
+        # start: mean stress of the two elements at each face
+        Je = ff._element_vectors(d); evol = np.bincount(self.row, self.V, len(m.eid)); Je /= np.where(evol > 0, evol, 1)[:, None]
+        q = self.q = np.zeros(4 * nt); W = np.zeros(4 * nt)
+        for s in blocks(nt, 500_000):
+            f = np.arange(4 * s.start, 4 * s.stop); b = self.nbr[f]; f = f[b > f]; b = self.nbr[f]; ta, tb = f // 4, b // 4; A = self._area(f)
+            q0 = np.einsum("ij,ij->i", Je[self.row[ta]] + Je[self.row[tb]], A) / 2; q[f], q[b] = q0, -q0
+            W[f] = W[b] = np.linalg.norm(A, axis=1) / np.maximum(np.linalg.norm(X[T[ta]].mean(1) - X[T[tb]].mean(1), axis=1), 1e-12)
+        del Je
+        self._boundary(evol)
+        n_in = np.zeros(len(m.eid))                               # self-balancing states have no load to compare with
+        for _, e, F in ff.gpf_blocks(): n_in += np.bincount(e, np.abs(F @ d) / 2, len(n_in))
+        out = self.nbr < 0; self.ref = ref = max(np.abs(q[out]).sum() / 2, np.abs(self.src).sum(), n_in.max(initial=0), 1e-300)
+        if self.lost > 1e-6 * ref: warnings.warn(f"{self.lost:.3g} N acts on nodes inside the mesh and is not in the flow lines. "
+                                                 "Gravity or a g-load: call mass_load() first. Bolt preload: subtract the preload step with minus()")
+        # smallest correction that balances every tet: one unknown per tet
+        r = self.src - q.reshape(-1, 4).sum(1); start = np.r_[0, np.cumsum((~out).reshape(-1, 4).sum(1))]
+        L = sp.csr_matrix((W[~out], self.nbr[~out] // 4, start), (nt, nt)); n_body, self.body = connected_components(L, False)
+        bal = np.bincount(self.body, r); self.body_error = float(np.abs(bal).max() / ref); r -= (bal / np.bincount(self.body, self.V))[self.body] * self.V
+        lam, self.iterations = self._balance(L, W.reshape(-1, 4).sum(1), r); num = den = 0.
+        for s in blocks(4 * nt):
+            f = np.arange(s.start, s.stop); f = f[~out[s]]; dq = W[f] * (lam[f // 4] - lam[self.nbr[f] // 4]); num += (dq ** 2 / W[f]).sum(); den += (q[f] ** 2 / W[f]).sum(); q[f] += dq
+        self.correction = float(np.sqrt(num / max(den, 1e-300))); self.imbalance = float(np.abs(q.reshape(-1, 4).sum(1) - self.src).max() / ref); self._entry()
+
+    def flux(self, t):
+        """Flux vector |force/area| at the centre of tets t."""
+        P = self.X[self.T[t]]; Q = self.q.reshape(-1, 4)[t]
+        return (Q.sum(1)[:, None] * P.mean(1) - np.einsum("ij,ijk->ik", Q, P)) / (3 * self.V[t][:, None])
+    def element(self, t): return self.ff.mesh.eid[self.row[t]]
+    def part(self, t): return self.ff.mesh.part[self.row[t]]
+
+    def _balance(self, L, diag, r, tol=1e-8, max_steps=5000):
+        """Conjugate gradients for (diag - L) x = r. Each step also balances whole clusters of tets
+        exactly, so about 100 steps are enough whatever the size of the model."""
+        n = len(r); c = np.zeros((n, 3), np.float32); x = np.zeros(n); stop = tol * np.sqrt(np.mean(self.q ** 2))
+        for k in range(4): c += self.X[self.T[:, k]] / 4
+        c = ((c - c.min(0)) / (self.V.sum() / min(n // 40 + 1, 40_000)) ** (1 / 3)).astype(np.int64)
+        c = ((c[:, 0] << 20 | c[:, 1]) << 20 | c[:, 2]) * (self.body.max() + 1) + self.body; g = np.unique(c, return_inverse=True)[1].ravel().astype(np.int32); del c
+        P = sp.csr_matrix((np.ones(n), g, np.arange(n + 1)), (n, g.max() + 1)); m = P.shape[1]; own = np.bincount(g, diag, m)
+        lu = splu((sp.diags((1 + 1e-10) * own) - P.T @ (L @ P)).tocsc(), permc_spec="MMD_AT_PLUS_A", options=dict(SymmetricMode=True)); del P
+        inv = 1 / np.where(diag > 0, diag, 1); pre = lambda r: inv * r + lu.solve(np.bincount(g, r, m))[g]; p = 0; rz = 1
+        for i in range(max_steps):
+            if max(r.max(), -r.min()) <= stop: return x, i
+            z = pre(r); new = r @ z; p = z + new / rz * p; rz = new; Ap = diag * p - L @ p; a = rz / (p @ Ap); x += a * p; r -= a * Ap
+        warnings.warn("The balance did not fully converge"); return x, max_steps
+
+    def _boundary(self, evol):
+        """Nodal loads, reactions and contact forces as flow through the outer faces; mass loads as flow from inside."""
+        ff, m = self.ff, self.ff.mesh; nn = len(m.nid); fo = np.flatnonzero(self.nbr < 0); F = self.nodes_of(fo); row = self.row[fo // 4]
+        self.kind, self.group = np.zeros(4 * len(self.T), np.int8), np.full(4 * len(self.T), -1, np.int32); area = np.linalg.norm(self._area(fo), axis=1)
+        face, node = [np.repeat(np.arange(len(fo)), 3)], [F.ravel()]; at = np.full(len(m.eid), -1)
+        for typ, i, c in m.groups:                                # midside nodes on the outer faces
+            if (typ, c.shape[1]) not in MIDS: continue
+            at[:] = -1; at[i] = np.arange(len(i)); k = np.flatnonzero(at[row] >= 0); C = c[at[row[k]]]; has = lambda j: (F[k] == C[:, [j]]).any(1)
+            for n, (a, b) in enumerate(MIDS[typ, c.shape[1]]): h = np.flatnonzero(has(a) & has(b)); face.append(k[h]); node.append(C[h, CORNERS[typ] + n])
+        face, node = np.concatenate(face), np.concatenate(node); count = np.bincount(face, minlength=len(fo)); self.lost = 0.
+        def spread(n, v, kind, g=-1):                             # each node: to the faces that carry most of this load
+            act = np.zeros(nn, bool); act[n] = True; val = np.zeros(nn); np.add.at(val, n, v); k = np.flatnonzero(act[node]); f, p = face[k], node[k]
+            h = np.bincount(f, minlength=len(fo))[f] / count[f]; top = np.zeros(nn); np.maximum.at(top, p, h); k = h > top[p] - 1e-9; f, p = f[k], p[k]
+            tot = np.bincount(p, area[f], nn); self.q[fo] -= np.bincount(f, area[f] / tot[p] * val[p], len(fo)); self.kind[fo[f]] = kind; self.group[fo[f]] = g
+            self.lost += np.abs(val[act & (tot == 0)]).sum()
+        for name, kind in (("app", LOAD), ("spc", SUPPORT)): n, f = ff.nodal(name); k = np.any(f != 0, axis=1); spread(n[k], f[k] @ self.d, kind)
+        g, n, f = ff.rows("link"); k = np.any(f != 0, axis=1); g, n, f = g[k], m.node(n[k]), f[k] @ self.d; names, g = np.unique(g, return_inverse=True); g = g.ravel()
+        for i in range(len(names)): spread(n[g == i], f[g == i], LINK, i)
+        self.src = np.zeros(len(self.T)); n, f = ff.nodal("body")
+        if len(n):                                                # to the elements around the node, by volume
+            val, w, e = np.zeros(nn), np.zeros(nn), np.zeros(len(m.eid)); val[n] = f @ self.d; G = [g for g in m.groups if g[0] in FACES]
+            for _, i, c in G:
+                for j in range(c.shape[1]): w += np.bincount(c[:, j], evol[i], nn)
+            for _, i, c in G:
+                for j in range(c.shape[1]): e[i] += evol[i] * val[c[:, j]] / w[c[:, j]]
+            self.src = e[self.row] * self.V / evol[self.row]
 
     def _entry(self):
-        self.tree = {}
+        self.tree = {}; f = np.flatnonzero(self.kind == LINK); tiny = 1e-12 * np.abs(self.q).max()
         for s in (1, -1):
-            for g in np.unique(self.group[self.kind == LINK]):
-                f = np.flatnonzero((self.kind == LINK) & (self.group == g) & (s * self.q < -1e-12 * np.abs(self.q).max()))
-                if len(f): self.tree[s, g] = (f, cKDTree(self.fc[f]))
+            for g in np.unique(self.group[f]):
+                k = f[(self.group[f] == g) & (s * self.q[f] < -tiny)]
+                if len(k): self.tree[s, g] = (k, cKDTree(self.X[self.nodes_of(k)].mean(1)))
 
-    # ---------- seeds ----------
+    # ---------- seeds: (tets, barycentric coordinates, force per line) ----------
+    def entering(self, kind):
+        """Total force entering through LOAD or SUPPORT faces, or starting INSIDE (mass loads)."""
+        return float(np.maximum(self.src, 0).sum() if kind == INSIDE else -self.q[(self.kind == kind) & (self.q < 0)].sum())
+
+    def seeds_loops(self, n, rng=0):
+        """n points spread by flux x volume, for force that only circulates inside."""
+        c = np.cumsum(np.concatenate([np.linalg.norm(self.flux(s), axis=1) * self.V[s] for s in blocks(len(self.T), 500_000)])); r = np.random.default_rng(rng)
+        return np.searchsorted(c, (np.arange(n) + .5) / n * c[-1]), r.dirichlet(np.ones(4), n), np.nan
+
+    def _on_faces(self, f, n, r, jitter):
+        c = np.cumsum(-self.q[f]); f = f[np.searchsorted(c, (np.arange(n) + jitter) / n * c[-1]).clip(0, len(f) - 1)]; lam = np.zeros((n, 4))
+        np.put_along_axis(lam, OPP[f % 4], r.dirichlet(np.ones(3), n), 1); return f // 4, lam, c[-1] / n
+
     def seeds_load(self, n, rng=0):
         """n points on the loaded surface, one per equal share of the force."""
-        f = np.flatnonzero((self.kind == LOAD) & (self.q < 0))
+        f = np.flatnonzero((self.kind == LOAD) & (self.q < 0)); r = np.random.default_rng(rng)
         if not len(f): raise ValueError("No load enters along this direction: seed from elements instead")
-        r = np.random.default_rng(rng); f = f[np.lexsort(np.round(self.fc[f], 6).T)]
-        c = np.cumsum(-self.q[f]); f = f[np.searchsorted(c, (np.arange(n) + r.random(n)) / n * c[-1]).clip(0, len(f) - 1)]
-        b = r.dirichlet(np.ones(3), n); lam = np.zeros((n, 4)); k = f % 4
-        opp = np.array(FACES["CTETRA"]); lam[:] = 0; np.put_along_axis(lam, opp[k], b, 1)
-        return f // 4, lam, c[-1] / n
+        return self._on_faces(f[np.lexsort(np.round(self.X[self.nodes_of(f)].mean(1), 6).T)], n, r, r.random(n))
 
     def seeds_support(self, force_per_line, rng=0):
         """Points where a support PULLS force into the model (uplift, local bending)."""
-        f = np.flatnonzero((self.kind == SUPPORT) & (self.q < 0)); r = np.random.default_rng(rng)
-        c = np.cumsum(-self.q[f]); n = int(round(c[-1] / force_per_line)) if len(f) else 0
-        if not n: return np.zeros(0, int), np.zeros((0, 4)), force_per_line
-        f = f[np.searchsorted(c, (np.arange(n) + .5) / n * c[-1])]; lam = np.zeros((n, 4))
-        np.put_along_axis(lam, np.array(FACES["CTETRA"])[f % 4], r.dirichlet(np.ones(3), n), 1)
-        return f // 4, lam, c[-1] / n
+        f = np.flatnonzero((self.kind == SUPPORT) & (self.q < 0)); n = int(round(-self.q[f].sum() / force_per_line))
+        return self._on_faces(f, n, np.random.default_rng(rng), .5) if n else (np.zeros(0, int), np.zeros((0, 4)), force_per_line)
+
+    def seeds_inside(self, force_per_line, rng=0):
+        """Points inside the material where a mass load starts."""
+        c = np.cumsum(np.maximum(self.src, 0)); n = int(round(c[-1] / force_per_line)); r = np.random.default_rng(rng)
+        return np.searchsorted(c, (np.arange(n) + .5) / max(n, 1) * c[-1]), r.dirichlet(np.ones(4), n), c[-1] / max(n, 1)
 
     def seeds_section(self, point, normal, elements, n, rng=0):
         """n points on a cut through `elements`, by force passing the cut (e.g. a bolt)."""
-        m = np.asarray(normal, float); m = m / np.linalg.norm(m); s = (self.X[self.T] - point) @ m
-        t = np.flatnonzero(np.isin(self.own, list(elements)) & (s.min(1) < 0) & (s.max(1) > 0))
-        w = np.abs(self.v[t] @ m) * self.V[t] / np.ptp(s[t], axis=1); r = np.random.default_rng(rng); c = np.cumsum(w)
+        m = np.asarray(normal, float); m = m / np.linalg.norm(m); s = ((self.X - point) @ m)[self.T]
+        t = np.flatnonzero(np.isin(self.row, self.ff.mesh.elem(np.array(list(elements)))) & (s.min(1) < 0) & (s.max(1) > 0))
+        w = np.abs(self.flux(t) @ m) * self.V[t] / np.ptp(s[t], axis=1); r = np.random.default_rng(rng); c = np.cumsum(w)
         t = t[np.searchsorted(c, (np.arange(n) + .5) / n * c[-1])]; lam = np.zeros((n, 4))
         for i, k in enumerate(t):
             lo, hi = s[k] < 0, s[k] >= 0; a, b = np.zeros(4), np.zeros(4)
@@ -152,88 +197,68 @@ class FlowField:
         return t, lam, np.nan
 
     # ---------- tracing ----------
-    def trace(self, tet, lam, sign=1, max_steps=100000, max_length=None):
+    def trace(self, tet, lam, sign=1, max_steps=100000, max_length=None, rng=0):
         """Exact walk from tet to tet. Returns [(points, flux, end kind, last tet, tet of each segment)].
-        End kind: LOAD, SUPPORT, LINK (contact without counterpart) or 9 (length limit:
-        a loop; by default 15 model diagonals)."""
-        max_length = max_length or 15 * np.linalg.norm(np.ptp(self.X, axis=0))
-        q = sign * self.q.reshape(-1, 4); V3 = 3 * self.V; tet, lam = tet.copy(), lam.copy(); n = len(tet)
-        path = [[l @ self.X[self.T[t]]] for t, l in zip(tet, lam)]; mag = [[np.linalg.norm(self.v[t])] for t in tet]; seen = [[] for _ in tet]
-        end = np.full(n, -1); run = np.zeros(n); tiny = 1e-12 * np.abs(q).max()
-        for _ in range(max_steps):
+        End kind: LOAD, SUPPORT, LINK (contact without counterpart), INSIDE (mass load acting
+        against the direction, or, backwards, where the line started) or LOOP (length limit,
+        by default 15 model diagonals)."""
+        max_length = max_length or 15 * self.size; n = len(tet); tet, lam = np.array(tet, np.int64), np.array(lam, float); q4 = self.q.reshape(-1, 4)
+        end = np.full(n, -1); run = np.zeros(n); tiny = 1e-12 * np.abs(self.q).max(); r = np.random.default_rng(rng); x0 = np.einsum("ij,ijk->ik", lam, self.X[self.T[tet]])
+        size = lambda t: np.linalg.norm(self.flux(t), axis=1); log = [(np.arange(n), x0.copy(), size(tet), np.full(n, -1))]
+        before = np.full(n, -1.)
+        for n_step in range(max_steps):
             A = np.flatnonzero(end < 0)
             if not len(A): break
-            t = tet[A]; Q = q[t]
-            with np.errstate(divide="ignore", invalid="ignore"): dt = np.where(Q > tiny, np.maximum(lam[A], 0) * V3[t][:, None] / Q, np.inf)
-            k = dt.argmin(1); step = dt[np.arange(len(A)), k]; dead = ~np.isfinite(step); end[A[dead]] = FREE
-            A, t, Q, k, step = A[~dead], t[~dead], Q[~dead], k[~dead], step[~dead]
-            l = np.maximum(lam[A] - step[:, None] * Q / V3[t][:, None], 0); l[np.arange(len(A)), k] = 0; l /= l.sum(1)[:, None]
-            x = np.einsum("ij,ijk->ik", l, self.X[self.T[t]]); f = 4 * t + k; o = self.nbr[f]
-            for i, a in enumerate(A):
-                run[a] += np.linalg.norm(x[i] - path[a][-1]); path[a].append(x[i]); mag[a].append(np.linalg.norm(self.v[t[i]])); seen[a].append(t[i])
-                if o[i] >= 0:
-                    tn = o[i] // 4; new = np.zeros(4)
-                    for j in range(4):
-                        if l[i, j] > 0 or j != k[i]:
-                            new[np.flatnonzero(self.T[tn] == self.T[t[i], j])] = l[i, j]
-                    tet[a], lam[a] = tn, new
-                elif self.kind[f[i]] == LINK:
-                    hit = self._cross(f[i], x[i], sign)
-                    if hit is None: end[a] = LINK
-                    else: tet[a], lam[a] = hit
-                else: end[a] = self.kind[f[i]]
-                if run[a] > max_length and end[a] < 0: end[a] = 9
-        return [(np.array(p), np.array(m), int(e), int(t), np.array(v)) for p, m, e, t, v in zip(path, mag, end, tet, seen)]
+            t, Q, l = tet[A], sign * q4[tet[A]], lam[A]; src = Q.sum(1)[:, None]
+            with np.errstate(divide="ignore", invalid="ignore"):              # time to each face; src bends the path
+                z = src * l / Q; dt = np.where(Q > tiny, np.where(np.abs(z) > 1e-9, -np.log1p(-z) / z, 1) * l / Q, np.inf); dt[~(z < 1) & (Q > tiny)] = np.inf
+            k = dt.argmin(1); step = dt[np.arange(len(A)), k]; dead = ~np.isfinite(step)
+            into = np.maximum(-Q, 0).sum(1); dead_in = (src[:, 0] < 0) & (r.random(len(A)) * into < -src[:, 0]); end[A[dead]] = FREE; end[A[dead_in]] = INSIDE
+            go = ~(dead | dead_in); A, t, Q, l, k, step, src = A[go], t[go], Q[go], l[go], k[go], step[go][:, None], src[go]
+            if not len(A): continue
+            with np.errstate(divide="ignore", invalid="ignore"): phi = np.where(np.abs(src * step) > 1e-9, np.expm1(src * step) / src, step)
+            l = np.maximum(l + (src * l - Q) * phi, 0); l[np.arange(len(A)), k] = 0; l /= l.sum(1)[:, None]
+            x = np.einsum("ij,ijk->ik", l, self.X[self.T[t]]); run[A] += np.linalg.norm(x - x0[A], axis=1); x0[A] = x; log.append((A, x, size(t), t))
+            f = 4 * t + k; o = self.nbr[f]; i = np.flatnonzero(o >= 0); tn = o[i] // 4; tet[A[i]] = tn
+            lam[A[i]] = ((self.T[tn][:, :, None] == self.T[t[i]][:, None, :]) * l[i][:, None, :]).sum(2)
+            i = np.flatnonzero(o < 0); end[A[i]] = self.kind[f[i]]; i = i[self.kind[f[i]] == LINK]
+            for g in np.unique(self.group[f[i]]): j = i[self.group[f[i]] == g]; self._cross(A[j], f[j], x[j], sign, g, tet, lam, end, r)
+            end[(run > max_length) & (end < 0)] = LOOP
+            if n_step % 200 == 199: end[(run <= before) & (end < 0)] = LOOP; before = run.copy()       # caught between two contact faces
+        who, P, M, S = (np.concatenate(a) for a in zip(*log)); o = np.argsort(who, kind="stable"); cut = np.cumsum(np.bincount(who, minlength=n))[:-1]
+        return [(p, m, int(e), int(t), v[1:]) for p, m, v, e, t in zip(np.split(P[o], cut), np.split(M[o], cut), np.split(S[o], cut), end, tet)] if n else []
 
-    def _cross(self, f, x, sign):
-        """Enter the facing part at the closest contact face that takes force in."""
-        got = self.tree.get((sign, self.group[f]))
-        if got is None: return None
-        faces, tree = got; _, j = tree.query(x, k=min(24, len(faces))); n = self.An[f] / np.linalg.norm(self.An[f]); best = None
-        for g in faces[np.atleast_1d(j)]:
-            if self.An[g] @ n > 0: continue
-            P = self.X[self.F[g]]; b = _closest(P, x); r = np.linalg.norm(b @ P - x)
-            if best is None or r < best[0]: best = (r, g, b)
-        if best is None: return None
-        _, g, b = best; lam = np.zeros(4); lam[list(FACES["CTETRA"][g % 4])] = b
-        return g // 4, lam
+    def _cross(self, a, f, x, sign, g, tet, lam, end, r):
+        """Lines a, at points x on contact faces f, enter the facing part at the closest contact face that takes force in."""
+        if (sign, g) not in self.tree: return
+        faces, tree = self.tree[sign, g]; k = min(24, len(faces)); _, j = tree.query(x, k=k); c = faces[j.reshape(len(a), k)]
+        b = _closest(self.X[self.nodes_of(c)], x[:, None]); gap = np.linalg.norm(np.einsum("nkj,nkji->nki", b, self.X[self.nodes_of(c)]) - x[:, None], axis=2)
+        gap[np.einsum("nki,ni->nk", self._area(c), self._area(f)) > 0] = np.inf; j = gap.argmin(1); m = np.arange(len(a)); ok = np.isfinite(gap[m, j]); a, c, b = a[ok], c[m, j][ok], b[m, j][ok]
+        end[a] = -1; tet[a] = c // 4; lam[a] = 0; lam[a[:, None], OPP[c % 4]] = .95 * b + .05 * r.dirichlet(np.ones(3), len(a))      # just off the face edge
 
     def section_flow(self, point, normal, elements=None):
         """Force through a flat cut according to this field (to compare with section())."""
-        m = np.asarray(normal, float); m = m / np.linalg.norm(m); s = (self.X[self.T] - point) @ m; tot = 0.
+        m = np.asarray(normal, float); m = m / np.linalg.norm(m); s = ((self.X - point) @ m)[self.T]; tot = 0.
         ok = (s.min(1) < 0) & (s.max(1) > 0)
-        if elements is not None: ok &= np.isin(self.own, list(elements))
+        if elements is not None: ok &= np.isin(self.row, self.ff.mesh.elem(np.array(list(elements))))
         for k in np.flatnonzero(ok):
             P, S = self.X[self.T[k]], s[k]
             c = np.array([P[i] + S[i] / (S[i] - S[j]) * (P[j] - P[i]) for i in range(4) for j in range(4) if S[i] < 0 <= S[j]])
             if len(c) < 3: continue
             u = np.cross(m, [1, 0, 0]) if abs(m[0]) < .9 else np.cross(m, [0, 1, 0]); u /= np.linalg.norm(u); w = np.cross(m, u)
             z = np.c_[(c - c.mean(0)) @ u, (c - c.mean(0)) @ w]; z = z[np.argsort(np.arctan2(z[:, 1], z[:, 0]))]
-            tot += abs(np.sum(z[:, 0] * np.roll(z[:, 1], -1) - z[:, 1] * np.roll(z[:, 0], -1))) / 2 * (self.v[k] @ m)
+            tot += abs(np.sum(z[:, 0] * np.roll(z[:, 1], -1) - z[:, 1] * np.roll(z[:, 0], -1))) / 2 * (self.flux([k])[0] @ m)
         return tot
 
 
-def _solve(L, r):
-    if L.shape[0] < 120000: return splu(L.tocsc(), permc_spec="MMD_AT_PLUS_A", options=dict(SymmetricMode=True)).solve(r)
-    try:
-        import pyamg
-        return pyamg.smoothed_aggregation_solver(L.tocsr()).solve(r, tol=1e-10, accel="cg")
-    except ImportError:
-        D = sp.diags(1 / L.diagonal()); x, info = cg(L, r, rtol=1e-9, M=D, maxiter=20000)
-        if info: warnings.warn("The balance solve did not fully converge; try pip install pyamg")
-        return x
-
-
 def _closest(P, x):
-    """Barycentric coordinates of the point of triangle P closest to x."""
-    E = np.c_[P[1] - P[0], P[2] - P[0]]; b = np.linalg.lstsq(E, x - P[0], rcond=None)[0]; b = np.r_[1 - b.sum(), b]
-    if (b >= 0).all(): return b
-    best = None
-    for i, j in ((0, 1), (1, 2), (2, 0)):
-        e = P[j] - P[i]; t = np.clip((x - P[i]) @ e / (e @ e), 0, 1); c = np.zeros(3); c[i], c[j] = 1 - t, t
-        r = np.linalg.norm(c @ P - x)
-        if best is None or r < best[0]: best = (r, c)
-    return best[1]
+    """Barycentric coordinates of the points of triangles P (..., 3, 3) closest to x (..., 3)."""
+    u, v, w = P[..., 1, :] - P[..., 0, :], P[..., 2, :] - P[..., 0, :], x - P[..., 0, :]; dot = lambda a, b: (a * b).sum(-1); uu, uv, vv, wu, wv = dot(u, u), dot(u, v), dot(v, v), dot(w, u), dot(w, v)
+    D = np.maximum(uu * vv - uv ** 2, 1e-300); s, t = (vv * wu - uv * wv) / D, (uu * wv - uv * wu) / D; best = np.stack([1 - s - t, s, t], -1); out = best.min(-1) < 0; near = np.where(out, np.inf, 0)
+    for i, j in ((0, 1), (1, 2), (2, 0)):                         # outside: the closest point of the three edges
+        e = P[..., j, :] - P[..., i, :]; h = np.clip(dot(x - P[..., i, :], e) / np.maximum(dot(e, e), 1e-300), 0, 1); r = np.linalg.norm(P[..., i, :] + h[..., None] * e - x, axis=-1)
+        c = np.zeros_like(best); c[..., i], c[..., j] = 1 - h, h; better = out & (r < near); best = np.where(better[..., None], c, best); near = np.where(better, r, near)
+    return best
 
 
 def smooth(p, m, width):

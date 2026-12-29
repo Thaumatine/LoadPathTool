@@ -12,10 +12,10 @@ def state(cfg,x):
     return ff(b,O[cfg]["els"])
 def couple(f,n=60):
     """Lines from the joints being pulled to the joints being pressed (no net load along y)."""
-    F=FlowField(f,(0,-1,0)); part=lambda t:f.elements[F.own[t]][2]
+    F=FlowField(f,(0,-1,0)); part=F.part
     g=-F.q[(F.kind==SUPPORT)&(F.q<0)].sum(); m=1500; t,l,w=F.seeds_support(g/m); out=[]
     for (p,h,e,z,v),s in zip(F.trace(t,l),t):
-        if e==SUPPORT and part(z)!=part(s): out.append(dict(points=p,flux=h,end=e,start_part=part(s),end_part=part(z),own=F.own[v],uplift=False))
+        if e==SUPPORT and part(z)!=part(s): out.append(dict(points=p,flux=h,end=e,start_part=part(s),end_part=part(z),own=F.element(v),uplift=False))
     out.sort(key=lambda o:(o["end_part"],o["start_part"])); k=max(1,round(len(out)/n)); return out[k//2::k],w*k,len(out)*w,F
 if __name__=="__main__":
     from collections import Counter

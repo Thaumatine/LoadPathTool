@@ -40,12 +40,12 @@ def moved(before, after, direction, n=60, match_load=False, part_name=str):
     d = np.asarray(direction, float); d = d / np.linalg.norm(d); tot = lambda f: sum(v @ d for v in f.app.values())
     if match_load: before = before.scaled(tot(after) / tot(before))
     if abs(tot(after) - tot(before)) > 1e-6 * abs(tot(after)): raise ValueError("Loads differ: use match_load=True")
-    D = after.minus(before); D.app.clear(); F = FlowField(D, d); part = lambda t: D.elements[F.own[t]][2]
+    D = after.minus(before); D.app.clear(); F = FlowField(D, d); part = F.part
     gross = -F.q[(F.kind == SUPPORT) & (F.q < 0)].sum(); m = 4000
     t, lam, w = F.seeds_support(gross / m); R = F.trace(t, lam); out = []
     for (p, g, e, z, v), s in zip(R, t):
         if e == SUPPORT and part(z) != part(s):
-            out.append(dict(points=p, flux=g, end=e, start_part=part(s), end_part=part(z), own=F.own[v], uplift=False))
+            out.append(dict(points=p, flux=g, end=e, start_part=part(s), end_part=part(z), own=F.element(v), uplift=False))
     out.sort(key=lambda o: (str(o["start_part"]), str(o["end_part"])))
     table = Counter((part_name(o["start_part"]), part_name(o["end_part"])) for o in out)
     k = max(1, len(out) // n)

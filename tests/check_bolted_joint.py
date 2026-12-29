@@ -4,6 +4,7 @@ import itertools
 import numpy as np
 import scipy.sparse as sp
 from scipy.sparse.linalg import spsolve
+from branches import branches
 from forceflow import ForceFlow
 H, E, NU, KP = 10., 2e5, .3, 1e7
 lam, mu = E*NU/(1+NU)/(1-2*NU), E/2/(1+NU)
@@ -117,6 +118,8 @@ for e in els:                                                                # t
     c = np.mean([xyz[n] for n in els[e][1]], 0)
     sig = -sum(np.outer(xyz[n]-c, ds.gpf[n, e]) for n in els[e][1])/V[e]
     assert np.allclose(sig, sig.T, atol=1e-5) and np.allclose(Fe[e], -sig@[0, 0, 1], atol=1e-5)
+b = branches(ds); bolt = next(r for r in b.rows if set(r["elements"].tolist()) <= set(shank)); print(b)      # the bolt is found as a branch
+assert np.isclose(bolt["along"], row["change"][0], atol=1e-3*Q) and np.allclose(sum(r["force"] for r in b.rows), [0, 0, Q], atol=1e-6*Q)
 En = ds.flow((0, 0, 1)); got = sum(w for w, _ in ds.paths(En, 400)); print(f"change, 400 strongest paths carry {got:.0f} of {Q:.0f} N")
 ds.write_vtk("bolt_change", (0, 0, 1))
 print("ALL CHECKS PASSED")

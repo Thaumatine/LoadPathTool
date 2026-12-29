@@ -8,6 +8,9 @@ real SOL 601 results, and there is no OP2/NAS adapter yet.
 
 ## Idea
 
+Everything starts from one finished result. The main path (`forceflow`, `branches`, `flowlines`,
+`forceflow_view`) needs no stiffness matrix, no extra load step and no change to the model.
+
 In a converged static state the forces at every node and element balance, whatever the
 material or contact does. For one force component, that makes force a flow that can be
 followed from load to support. Averaged stresses do not conserve this flow, so
@@ -17,9 +20,10 @@ crosses a free surface. Each line then carries a fixed force and ends at a suppo
 | File | What it does |
 |---|---|
 | `forceflow.py` | Nodal forces, balance check, section forces, load-step difference |
+| `branches.py` | Finds the branches by itself, with the exact force and moment in each |
 | `flowlines.py` | Balanced flow field and line tracing |
 | `forceflow_view.py` | 3D views in PyVista |
-| `loadpath_tools.py` | Force through a part, what moved between two states, split between branches, load balance, tangent U*, stiffening value |
+| `loadpath_tools.py` | Optional design tools: force through a part, what moved between two states. Some of them (U*, stiffening value, load balance) need a stiffness matrix or a second solution |
 
 A *branch* is any piece of material that carries part of the load next to others: a rib,
 wall, boss, bolt, or a strip of a thick section.
@@ -32,14 +36,18 @@ wall, boss, bolt, or a strip of a thick section.
 ## Use
 
 ```python
+from branches import branches
 from forceflow import ForceFlow
 from forceflow_view import view
 
 ff = ForceFlow(xyz, elements, gpf, applied, reactions, links)
 print(ff.check())                          # do this first: must be close to zero
-view(ff, direction=(0, 0, -1), color_by="end")
+
+b = branches(ff); print(b)                 # finds the branches, with force, share and moment
+view(ff, b.d, branches=b)                  # flow lines coloured by branch
 
 change = loaded.minus(preloaded)           # effect of the service load on a bolted joint
+ff.mass_load({1: 7.2e-9}, (0, 0, -9810))   # gravity or g-load: density per property, acceleration
 ```
 
 What each input must hold (see the `ForceFlow` docstring for the layout):
@@ -48,6 +56,38 @@ What each input must hold (see the `ForceFlow` docstring for the layout):
 - `gpf`: only the element rows of GPFORCE, including midside nodes
 - `links`: contact and MPC/RBE forces, with **both** sides of each pair
 - deformed coordinates if displacements are large
+
+## Branches
+
+`branches()` cuts the model at 60 distances from its supports, measured through the material and
+across contacts. Where the cut falls apart into separate pieces, each piece is a branch, so nothing
+has to be named: seven brackets on one fixed base plate come out as seven branches. The forces are
+sums of GPFORCE over the cut nodes, so they add up to the load exactly. `print(b)` also lists how
+many branches there are at each distance; `b.at(35.)` gives the split at another one. With bolt
+preload, use `branches(loaded.minus(preloaded))`: contact and bolt then show up as branches of the joint.
+
+## Gravity and g-loads
+
+A mass load starts everywhere inside the material, not on a surface. OLOAD does not tell the two
+apart, so call `mass_load()` first. It checks that most nodes really carry density x acceleration
+and warns if they do not. Lines then start inside the material as well, in proportion to the mass.
+
+## Large models
+
+Pass numpy arrays instead of dicts and lists (`ForceFlow` docstring). They are used without copying
+and the large tables are read in blocks, so `np.load(..., mmap_mode="r")` works too. Read one load
+step from the OP2, plus the preload step if there is one, not the whole file: for 10 million CTETRA10,
+GPFORCE is about 100 million rows per step.
+
+Measured with 2 cores and 8 GB of memory, on a synthetic model (base plate, seven struts, top plate):
+
+| CTETRA10 elements | Branches | Flow field, per direction | 130 lines | Everything, incl. checks | Peak memory |
+|---|---|---|---|---|---|
+| 162,000 | 0.4 s | 0.8 s | 0.3 s | 2 s | 0.5 GB |
+| 1.29 million | 2 s | 11 s | 1 s | 16 s | 1.3 GB |
+| 10.4 million | 15 s | 103 s | 4 s | 2.5 min | 6.3 GB |
+
+Reading the OP2 and the mesh comes on top of this.
 
 Supported solids: CTETRA (4, 10), CPENTA (6, 15), CHEXA (8, 20). Shells and beams are not traced.
 
@@ -58,13 +98,26 @@ Run from `examples/`:
 - `example_indeterminate.py`: beam on three supports, one with a gap that closes under load
 - `example_3d.py`, `casting_tools.py`: casting with uneven supports, and all the design tools
 - `example_bracket.py`, `bracket_study.py`: 10 kg on a ribbed bracket with five preloaded bolts
+- `example_house.py`: two-storey timber-frame house under snow, floor load, weight and wind
+- `example_manifold.py`, `manifold_lines.py`: exhaust manifold heated and cooled on a cylinder head, with slip
 
-`web/` holds the two interactive pages. Serve a folder with `python -m http.server` to open one.
+`web/` holds the interactive pages. Serve a folder with `python -m http.server` to open one.
+
+## Thermal loads and preload
+
+These balance themselves, so there may be no applied load. Lines then run from support to
+support, or in closed loops inside the part if the supports carry nothing. For loops the lines
+show the route, not the amount. Thermal forces must be inside the element forces, not listed as
+applied loads: heat a one-material part that can expand freely, and every element force should
+be close to zero. `ustar()` and `stiffening_value()` do not apply to thermal loads.
 
 ## Known limits
 
-- Forces acting inside the mesh, such as a bolt preload plane, are left out of the lines (a warning is given).
+- Forces acting inside the mesh, such as a bolt preload plane, are left out of the lines (a warning is given). Mass loads are included after `mass_load()`.
+- Two branches closer together than one element, or touching through the mesh, count as one. A thick section without gaps is one branch.
+- A boss or lug with more than 0.5 % of a mass load counts as a branch, since its own weight passes its root (`min_share`).
 - Across contact, a line jumps to the closest matching face, so detail right at the interface is approximate.
 - Tangent U* needs a symmetric stiffness matrix. Check it against a real nonlinear step first.
-- Largest model tried: about 15,000 elements. Memory and speed on large models are untested.
+- The large models above are synthetic (one linear body, no contact). `flow()`, `paths()`, `write_vtk()` and `loadpath_tools.py` still use Python dicts and suit small models only.
+- There is no reader for .nas or .op2 files here: the arrays must come from your own parser.
 - Comparing two designs needs the same mesh numbering, apart from added or removed elements.

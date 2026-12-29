@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>House load path</title>
+<meta name="claude:search" content="Interactive 3D view of how loads travel through a two-storey timber-frame house. Drag to rotate, switch between snow, floor load, self-weight and wind, and swap the load-bearing centre wall for a beam on posts. Coloured lines follow studs, joists and roof trusses to the foundation. Structural framing explorer.">
+<link href="https://fonts.googleapis.com/css2?family=Work+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#1a1312);--ink:light-dark(#1d1412,#f6eeea);--soft:light-dark(#645550,#bba9a2);--line:light-dark(#d5c9c4,#483a36);--red:light-dark(#8f2d20,#d9614c);--on:light-dark(#fff,#1a1312);--wood:light-dark(#b98242,#d9a866);
+--front:light-dark(#257de0,#4a9cf5);--back:light-dark(#e8651f,#f07a38);--centre:light-dark(#00a383,#13bd9b);--left:light-dark(#c98900,#e0a516);--right:light-dark(#d9589a,#ee7fac)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Work Sans",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1100px;margin:auto;padding:18px 16px 32px}p{margin:0;max-width:68ch}
+h1{font-size:clamp(27px,6.4vw,42px);line-height:1.06;font-weight:600;margin:0 0 8px}
+button{font:inherit;font-size:15px;line-height:1.2;color:var(--ink);background:none;cursor:pointer;min-height:44px;padding:6px 12px;border:1px solid var(--line)}
+button[aria-pressed=true]{background:var(--red);border-color:var(--red);color:var(--on);font-weight:600}
+button:focus-visible,input:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+.note{color:var(--soft);font-size:14px;margin-top:10px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style></head><body><main>
+<h1 id="h">House load path</h1><p id="lead" style="min-height:6em">Loading the house…</p>
+<style>
+.g{display:grid;gap:8px;margin-top:10px}.g4{grid-template-columns:repeat(4,minmax(0,1fr))}.g2{grid-template-columns:repeat(2,minmax(0,1fr))}.g4 button{padding:6px 2px}
+#stage{position:relative;height:min(50vh,620px);min-height:350px;margin:6px -16px 0;touch-action:none;cursor:grab;overflow:hidden}#stage canvas{display:block;width:100%;height:100%}
+.tag{position:absolute;left:0;top:0;font-size:13px;line-height:1.2;font-weight:600;text-align:center;pointer-events:none;padding:3px 6px;background:var(--bg);border:1px solid var(--line);white-space:nowrap}
+.row{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center}.row label{display:flex;align-items:center;gap:9px;min-height:44px}input{accent-color:var(--red);width:22px;height:22px}
+</style>
+<div class="g g4" id="case"><button data-v="snow">Snow</button><button data-v="floor">Floor load</button><button data-v="weight">Weight</button><button data-v="wind">Wind</button></div>
+<div class="g g2" id="plan"><button data-v="0">Load-bearing centre wall</button><button data-v="1">Open plan, beam on posts</button></div>
+<div id="stage" aria-label="3D house frame, drag to rotate"></div>
+<div class="row"><label><input id="sheath" type="checkbox"> Sheathing</label><label><input id="dots" type="checkbox" checked> Moving dots</label><button id="reset">Reset view</button></div>
+<p id="per" style="font-weight:600;margin-top:8px"></p>
+<style>table{width:100%;border-collapse:collapse;margin:10px 0 4px;font-variant-numeric:tabular-nums}th,td{padding:9px 4px;text-align:right;border-bottom:1px solid var(--line)}th{font-weight:600;color:var(--soft);font-size:14px;vertical-align:bottom}th:first-child,td:first-child{text-align:left}td:first-child{white-space:nowrap}.sw{display:inline-block;width:14px;height:14px;margin-right:8px;vertical-align:-1px}</style>
+<table><thead><tr><th>Ends at</th><th>Carries, kN</th><th>Share</th><th>Busiest stud or post, kN</th></tr></thead><tbody id="tb"></tbody></table>
+<p class="note" id="ld"></p>
+<p class="note">The house is 9.6 × 7.2 m with studs and joists every 600 mm, trusses every 1.2 m and OSB sheathing. The frame is linear elastic and firmly anchored to the foundation. Loads are assumed typical values without safety factors, so this explains the principle and is not a design check.</p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>{
+const $=i=>document.getElementById(i),T=THREE,stage=$('stage'),W=['front','back','centre','left','right'];
+const NM={front:'Front wall',back:'Back wall',centre:'Centre wall',left:'Left gable',right:'Right gable'},AT={front:[4.8,-1.6,-.5],back:[6.6,8.8,0],centre:[4.2,3.6,0],left:[-1.6,3.6,0],right:[11.4,3.6,-.3]};
+const TX={snow0:['Snow goes to the long walls','The roof trusses span from front to back, so the centre wall gets almost nothing. Above the patio door, the header hands its load to the studs on each side.'],
+snow1:['Snow ignores the open plan','The trusses still span the whole house, so removing the centre wall downstairs changes nothing here.'],
+floor0:['The centre wall takes nearly half the floor','The joists span from each long wall to the middle. The centre wall meets both halves, so it carries about as much as the front and back walls together.'],
+floor1:['The beam gathers the load into two posts','What the centre wall spread over many studs now lands on two posts, 23.6 kN on each. The busiest stud in the wall had 6.8 kN, so the posts need solid footings.'],
+weight0:['The weight spreads to every wall','Roof and walls go straight down through the outer walls. Half of the upper floor joins at the centre wall.'],
+weight1:['The outer walls keep their weight','Only the upper floor is rerouted, through the beam to the two posts and the gable walls.'],
+wind0:['Walls facing sideways resist the wind','The front wall only passes the wind on. Floor and ceiling act like flat beams and carry it to the gable walls, whose sheathing brings about three quarters of it to the ground.'],
+wind1:['Wind does not need the centre wall','The route is the same: into the floor and ceiling, across to the gable walls and down through their sheathing.']};
+const LD={snow:'Load: snow, 1.6 kN per m² of roof plan.',floor:'Load: people and furniture upstairs, 2.0 kN/m².',weight:'Load: roof and floor 0.6 kN/m² each, walls 0.4 kN/m².',wind:'Load: 0.5 kN/m² pressure in front and 0.3 kN/m² suction behind; wind on the roof is left out. The lines show the sideways force. The same wind also tries to lift the two front corners with about 6 kN each, more than the 2.5 kN of weight there, so they need hold-downs.'};
+const css=v=>{const e=document.createElement('i');e.style.color=`var(${v})`;document.body.append(e);const c=getComputedStyle(e).color;e.remove();return new T.Color(c)};
+const start={a:-1.05,e:.3,d:27};let cam={...start},scene,camera,ren,data,cs='snow',op=0,group,pulses=[],tags={},dirty=true;
+if(matchMedia('(prefers-reduced-motion:reduce)').matches)$('dots').checked=false;
+const M=new T.Matrix4(),V=new T.Vector3(),kn=x=>{const s=(x/1000).toFixed(1).replace('-','−');return s=='−0.0'?'0.0':s};
+function show(){for(const [id,v] of [['case',cs],['plan',op]])for(const b of $(id).children)b.setAttribute('aria-pressed',b.dataset.v==v);
+ if(group){scene.remove(group);group.traverse(o=>o.geometry&&o.geometry.dispose())}group=new T.Group();pulses=[];
+ const v=data.views.find(x=>x.case==cs&&x.open==op),m=data.models[op],box=new T.BoxGeometry(1,1,1);
+ const wood=new T.InstancedMesh(box,new T.MeshLambertMaterial({color:css('--wood'),transparent:true,opacity:.3,depthWrite:false}),m.bars.length);wood.frustumCulled=false;wood.renderOrder=2;
+ m.bars.forEach((b,i)=>{const p=new T.Vector3(b[0],b[1],b[2]),q=new T.Vector3(b[3],b[4],b[5]),x=q.clone().sub(p),l=x.length();x.normalize();const y=new T.Vector3(b[8],b[9],b[10]).cross(x).normalize(),z=x.clone().cross(y);
+  M.makeBasis(x.clone().multiplyScalar(l),y.multiplyScalar(b[6]),z.multiplyScalar(b[7])).setPosition(p.add(q).multiplyScalar(.5));wood.setMatrixAt(i,M)});group.add(wood);
+ if($('sheath').checked){const P=[];for(const a of m.panels){const g=i=>a.slice(3*i,3*i+3);P.push(...g(0),...g(1),...g(2),...g(0),...g(2),...g(3))}const g=new T.BufferGeometry();g.setAttribute('position',new T.Float32BufferAttribute(P,3));g.computeVertexNormals();
+  const s=new T.Mesh(g,new T.MeshLambertMaterial({color:css('--red'),transparent:true,opacity:.13,side:T.DoubleSide,depthWrite:false}));s.renderOrder=3;group.add(s)}
+ const mats=Object.fromEntries(W.map(w=>[w,new T.MeshLambertMaterial({color:css('--'+w)})]));
+ for(const [xyz,w] of v.lines){const c=new T.CurvePath(),P=[],L=[0];for(let i=0;i<xyz.length;i+=3)P.push(new T.Vector3(xyz[i]/100,xyz[i+1]/100,xyz[i+2]/100));if(P.length<2)continue;
+  for(let i=1;i<P.length;i++){L.push(L[i-1]+P[i].distanceTo(P[i-1]));const s=new T.Mesh(cyl,mats[w]),d=P[i].clone().sub(P[i-1]);s.position.copy(P[i]).add(P[i-1]).multiplyScalar(.5);s.scale.set(1,d.length(),1);s.quaternion.setFromUnitVectors(up,d.normalize());group.add(s)}
+  pulses.push({P,L,o:Math.random()*L[L.length-1]})}
+ const dots=new T.InstancedMesh(new T.SphereGeometry(.05,8,6),new T.MeshBasicMaterial({color:css('--ink')}),pulses.length);dots.name='d';dots.frustumCulled=false;group.add(dots);
+ const A=(x,y,z,d,l)=>group.add(new T.ArrowHelper(d,new T.Vector3(x,y,z),l,css('--red'),.35,.22)),dn=new T.Vector3(0,0,-1),wy=new T.Vector3(0,1,0);
+ if(cs=='snow'||cs=='weight')for(const x of[1.2,4.8,8.4])for(const y of[1.8,5.4])A(x,y,7.6,dn,1.3);if(cs=='floor'||cs=='weight')for(const x of[1.5,4.8,8.1])for(const y of[1.8,5.4])A(x,y,3.7,dn,1.05);
+ if(cs=='wind')for(const x of[1,4.8,8.6])for(const z of[1.3,3.8])A(x,-2,z,wy,1.6);
+ scene.add(group);const tx=TX[cs+op];$('h').textContent=tx[0];$('lead').textContent=tx[1];$('per').textContent=`Each line is ${v.per} N, coloured by where it reaches the ground`;$('ld').textContent=LD[cs]+(cs=='wind'||cs=='weight'?' A small part acts straight on the foundation and has no path to draw.':'');
+ $('tb').innerHTML=W.map(w=>{const [f,t]=v.walls[w],nm=w=='centre'&&op?'Two posts':NM[w];return `<tr><td><i class="sw" style="background:var(--${w})"></i>${nm}</td><td>${kn(f)}</td><td>${Math.abs(Math.round(100*f/v.total))}%</td><td>${kn(Math.max(0,t))}</td></tr>`}).join('');
+ for(const w of W){tags[w].innerHTML=`${w=='centre'&&op?'Posts':w[0].toUpperCase()+w.slice(1)}<br>${kn(v.walls[w][0])} kN`}dirty=true}
+let cyl,up=new T.Vector3(0,1,0);
+function size(){const w=stage.clientWidth,h=stage.clientHeight;ren.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix();dirty=true}
+function frame(t){requestAnimationFrame(frame);if(!group)return;const on=$('dots').checked,ds=group.getObjectByName('d');ds.visible=on;if(!on&&!dirty)return;dirty=false;
+ if(on){pulses.forEach((p,i)=>{const n=p.L.length,s=(p.o+t*.0016)%p.L[n-1];let k=1;while(k<n-1&&p.L[k]<s)k++;V.lerpVectors(p.P[k-1],p.P[k],(s-p.L[k-1])/(p.L[k]-p.L[k-1]||1));ds.setMatrixAt(i,M.makeTranslation(V.x,V.y,V.z))});ds.instanceMatrix.needsUpdate=true}
+ const D=cam.d*Math.max(1,1.02/camera.aspect),c=Math.cos(cam.e);camera.position.set(4.8+D*c*Math.cos(cam.a),3.6+D*c*Math.sin(cam.a),3.1+D*Math.sin(cam.e));camera.lookAt(4.8,3.6,3.1);ren.render(scene,camera);
+ const w=stage.clientWidth,h=stage.clientHeight;for(const k of W){const e=tags[k];V.set(...AT[k]).project(camera);const a=e.offsetWidth/2+4,b=e.offsetHeight/2+2;e.style.transform=`translate(${Math.max(a,Math.min(w-a,(V.x+1)/2*w))}px,${Math.max(b,Math.min(h-b,(1-V.y)/2*h+12))}px) translate(-50%,-50%)`}}
+const pts=new Map();let gap=0;const zoom=f=>{cam.d=Math.max(6,Math.min(60,cam.d*f));dirty=true};
+stage.addEventListener('pointerdown',e=>{stage.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);gap=0});
+stage.addEventListener('pointermove',e=>{const p=pts.get(e.pointerId);if(!p)return;const dx=e.clientX-p[0],dy=e.clientY-p[1];pts.set(e.pointerId,[e.clientX,e.clientY]);
+ if(pts.size==1){cam.a-=dx*.008;cam.e=Math.max(-.3,Math.min(1.5,cam.e+dy*.008))}else{const [a,b]=[...pts.values()],g=Math.hypot(a[0]-b[0],a[1]-b[1]);if(gap)zoom(gap/g);gap=g}dirty=true});
+for(const n of ['pointerup','pointercancel'])stage.addEventListener(n,e=>{pts.delete(e.pointerId);gap=0});
+stage.addEventListener('wheel',e=>{e.preventDefault();zoom(Math.exp(e.deltaY*.001))},{passive:false});
+$('case').onclick=e=>{const b=e.target.closest('button');if(b){cs=b.dataset.v;show()}};$('plan').onclick=e=>{const b=e.target.closest('button');if(b){op=+b.dataset.v;show()}};
+$('sheath').onchange=()=>show();$('dots').onchange=()=>dirty=true;$('reset').onclick=()=>{cam={...start};dirty=true};
+fetch('scene.json').then(r=>r.json()).then(j=>{data=j;cyl=new T.CylinderGeometry(.017,.017,1,5);scene=new T.Scene();camera=new T.PerspectiveCamera(28,1,.5,300);camera.up.set(0,0,1);
+ ren=new T.WebGLRenderer({antialias:true,alpha:true});ren.setPixelRatio(Math.min(2,devicePixelRatio));stage.append(ren.domElement);scene.add(new T.AmbientLight(0xffffff,.75));const s=new T.DirectionalLight(0xffffff,.5);s.position.set(5,-15,20);scene.add(s);
+ for(const w of W){const e=document.createElement('div');e.className='tag';stage.append(e);tags[w]=e}
+ cyl.dispose=()=>{};show();size();const ro=new ResizeObserver(size);ro.observe(stage);requestAnimationFrame(frame);
+ const mo=new MutationObserver(show);mo.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});matchMedia('(prefers-color-scheme:dark)').addEventListener('change',show)
+}).catch(e=>{$('lead').textContent='The 3D view could not start in this browser. '+e.message});
+}</script></body></html>
