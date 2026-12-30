@@ -66,6 +66,14 @@ sums of GPFORCE over the cut nodes, so they add up to the load exactly. `print(b
 many branches there are at each distance; `b.at(35.)` gives the split at another one. With bolt
 preload, use `branches(loaded.minus(preloaded))`: contact and bolt then show up as branches of the joint.
 
+## Number of lines
+
+`view(ff, d, n=200)` draws 200 thin lines, `n=3` draws three thick ones. Every line carries the same
+force, written in the view, and its cross-section follows that force, so all lines together are equally
+thick whatever `n` is. Each line shown is a typical one of the bundle it stands for. With few lines, a path that carries
+less than one line may not be drawn; `branches=b` still labels every branch with its share. Thickness is relative to
+the total force of that view: to compare two load cases, set `radius=` by hand.
+
 ## Gravity and g-loads
 
 A mass load starts everywhere inside the material, not on a surface. OLOAD does not tell the two
