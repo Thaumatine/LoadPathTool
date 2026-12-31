@@ -15,4 +15,4 @@ examples = ["pypardiso", "gmsh"]
 test = ["pytest"]
 
 [tool.setuptools]
-py-modules = ["forceflow", "branches", "flowlines", "forceflow_view", "loadpath_tools"]
+py-modules = ["forceflow", "branches", "flowlines", "shafts", "forceflow_view", "loadpath_tools"]

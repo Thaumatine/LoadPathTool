@@ -38,10 +38,13 @@ def _is_arrays(t, n): return isinstance(t, tuple) and len(t) == n and all(isinst
 
 
 def _table(rows, nk):
-    """Id columns and an (n, 3) force array, from rows or from a tuple of arrays."""
-    if _is_arrays(rows, nk + 1): return (*rows[:nk], rows[nk])
-    rows = list(rows)
-    return (*(np.array([r[i] for r in rows]) for i in range(nk)), np.array([r[nk:nk + 3] for r in rows], float).reshape(-1, 3))
+    """Id columns, an (n, 3) force array and {node: moment}, from rows or from a tuple of arrays."""
+    if _is_arrays(rows, nk + 1): ids, F = rows[:nk], rows[nk]; M = F[:, 3:]
+    else: rows = list(rows); ids = [np.array([r[i] for r in rows]) for i in range(nk)]; F = np.array([(*r[nk:], 0, 0, 0)[:6] for r in rows], float).reshape(-1, 6); M = F[:, 3:]
+    turn = {}
+    if nk == 1 and M.shape[1]:
+        for i in np.flatnonzero(np.any(M != 0, axis=1)): turn[ids[0][i].item()] = turn.get(ids[0][i].item(), 0) + np.asarray(M[i], float)
+    return (*ids, F[:, :3] if F.shape[1] > 3 else F), turn
 
 
 def _merge(ids, F):
@@ -138,9 +141,13 @@ class ForceFlow:
         Large models: pass numpy arrays instead, which are used as they are:
         xyz = (ids, coordinates), elements = [(type, eids, connectivity, property ids), ...],
         every force table = (ids..., forces), e.g. gpf = (nodes, eids, forces).
+
+        applied and reactions may have three more columns, mx, my, mz. They tell a rotational
+        SPC or an applied torque on the free node of an RBE apart (`turn`).
         """
         self._xyz, self._elements, self._mesh = xyz, elements, None; self._dict = {}
-        self._rows = {k: _table(r, KEYS[k]) for k, r in zip(KEYS, (gpf, applied, reactions, links, body))}
+        self._rows, self.turn = {}, {}                            # force tables; {"app" | "spc": {node: moment}}
+        for k, r in zip(KEYS, (gpf, applied, reactions, links, body)): self._rows[k], self.turn[k] = _table(r, KEYS[k])
 
     # ---------- data ----------
     @property
@@ -263,7 +270,23 @@ class ForceFlow:
     def scaled(self, a):
         """The same force pattern with every force multiplied by a."""
         out = self._new()
-        for name in KEYS: *ids, F = self.rows(name); out._rows[name] = (*ids, a * F)
+        for name in KEYS: *ids, F = self.rows(name); out._rows[name] = (*ids, a * F); out.turn[name] = {n: a * M for n, M in self.turn[name].items()}
+        return out
+
+    def only(self, parts):
+        """The model cut down to some property ids. What the rest does to them stays as one-sided
+        links: contact and RBE groups under their own name, a shared mesh as "part <property_id>"."""
+        m = self.mesh; keep = np.isin(m.part, list(parts)); inside, solid = np.zeros(len(m.nid), bool), np.zeros(len(m.nid), bool)
+        if not keep.any(): raise ValueError(f"No elements with property id {list(parts)}")
+        for _, i, c in m.groups: solid[c] = True; inside[c[keep[i]]] = True
+        out = ForceFlow((m.nid, m.X), [(t, m.eid[i[keep[i]]], m.nid[c[keep[i]]], m.part[i[keep[i]]]) for t, i, c in m.groups if keep[i].any()], ()); got, cut = [], []
+        for n, e, F in self.gpf_blocks():
+            k = keep[e]; got.append((m.nid[n[k]], m.eid[e[k]], F[k])); k = ~k & inside[n]; cut.append((m.part[e[k]], m.nid[n[k]], F[k]))
+        out._rows["gpf"] = tuple(np.concatenate(x) for x in zip(*got)); g, n, F = self.rows("link"); r = m.node(n)
+        k = np.isin(g, np.unique(g[inside[r]])) & (inside[r] | ~solid[r]); links = [(str(a), b, f) for a, b, f in zip(g[k], n[k], F[k])]; free = np.zeros(len(m.nid), bool); free[r[k]] = True
+        p, q, G = (np.concatenate(x) for x in zip(*cut)); links += [(f"part {a}", b, f) for a, b, f in zip(p, q, G)]; out._rows["link"] = _table([(a, b, *f) for a, b, f in links], 2)[0]
+        for name in ("app", "spc", "body"):
+            n, F = self.rows(name); r = m.node(n); k = inside[r] | free[r]; out._rows[name] = (n[k], F[k]); use = set(m.nid[inside | free].tolist()); out.turn[name] = {a: M for a, M in self.turn[name].items() if a in use}
         return out
 
     def minus(self, base):
@@ -284,6 +307,7 @@ class ForceFlow:
             if not len(G): out._rows[name] = (*i, F)
             elif len(F) == len(G) and all(np.array_equal(a, b) for a, b in zip(i, j)): out._rows[name] = (*i, F - G)      # same table layout in both steps
             else: out._rows[name] = _merge([np.concatenate(x) if len(F) else x[1] for x in zip(i, j)], np.vstack([F, -G]))
+            t, u = self.turn[name], base.turn[name]; out.turn[name] = {n: t.get(n, 0) - u.get(n, np.zeros(3)) for n in t.keys() | u.keys()}
         return out
 
     def section(self, point, normal, elements=None):
@@ -384,8 +408,10 @@ class ForceFlow:
         return dict(zip(self.mesh.eid.tolist(), self._element_vectors(direction)))
 
     def _element_vectors(self, direction):
-        d = np.asarray(direction, float); d = d / np.linalg.norm(d); m = self.mesh; J = np.zeros((len(m.eid), 3))
-        for n, e, f in self.gpf_blocks(): J += add_up(e, (m.X[n] - m.cen[e]) * (f @ d)[:, None], len(J))
+        """direction: a vector, or a function (node rows, forces) -> what flows."""
+        m = self.mesh; J = np.zeros((len(m.eid), 3))
+        if not callable(direction): d = np.asarray(direction, float); d = d / np.linalg.norm(d); direction = lambda n, f: f @ d
+        for n, e, f in self.gpf_blocks(): J += add_up(e, (m.X[n] - m.cen[e]) * direction(n, f)[:, None], len(J))
         return J
 
     def volumes(self):

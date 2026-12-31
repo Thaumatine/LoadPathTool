@@ -22,7 +22,8 @@ crosses a free surface. Each line then carries a fixed force and ends at a suppo
 | `forceflow.py` | Nodal forces, balance check, section forces, load-step difference, mass and inertia loads |
 | `branches.py` | Finds the branches by itself, with the exact force and moment in each |
 | `flowlines.py` | Balanced flow field and line tracing |
-| `forceflow_view.py` | 3D views in PyVista |
+| `shafts.py` | Torque in shafts: what puts it in, what takes it out, the peak |
+| `forceflow_view.py` | 3D views in PyVista: flow lines, summary, two designs side by side, torque |
 | `loadpath_tools.py` | Optional design tools: force through a part, what moved between two states. Some of them (U*, stiffening value, load balance) need a stiffness matrix or a second solution |
 
 A *branch* is any piece of material that carries part of the load next to others: a rib,
@@ -74,6 +75,37 @@ thick whatever `n` is. Each line shown is a typical one of the bundle it stands 
 less than one line may not be drawn; `branches=b` still labels every branch with its share. Thickness is relative to
 the total force of that view: to compare two load cases, set `radius=` by hand.
 
+## Pictures for a report
+
+- `view_summary(ff)` draws one tube per branch. Its thickness follows the force, and arrows show load and
+  reactions with their share. A pulled branch has a minus sign and its arrow points the other way. The tube
+  is a typical path: use `view()` to see how the force spreads inside a branch.
+- `view_compare(before, after)` puts two designs side by side with the same camera, colours and thickness
+  scale, and writes the old share next to the new one. Branches are paired by position, so the
+  meshes may differ.
+
+All views take `screenshot="name.png"`, and `camera=` as in PyVista.
+
+## Shafts, gears and torque
+
+A force line in a twisted shaft runs like a corkscrew. That is correct, because the torsional shear is part
+of the same force component, but it says nothing about the way to the bearings. Two options:
+
+```python
+view(ff, (1, 0, 0), shafts=[3, 7])                                # property ids of shafts and gears
+view_torque(ff, {"input": [3, 7], "vertical": [8], "output": [5]})
+print(shaft_torque(ff, [3, 7], "input"))                          # from shafts import shaft_torque
+```
+
+- `shafts=` lets force lines take the shortest way through these parts. The force through each
+  cross-section and into each bearing stays exact, but the route inside the shaft is simplified.
+- `view_torque()` follows the torque about the axis of each shaft. The lines run from the tooth to the
+  other gear or to the support. The axis is found from the shape, or give `axes={name: (point, direction)}`.
+- Each line is the same share of the torque of its own shaft, so in a gear train without losses it is
+  also the same share of the power in every shaft. Units N and mm are assumed; change with `unit=`.
+- A rotational SPC on an RBE carries no force, only a moment. Give `reactions` as
+  `(node, fx, fy, fz, mx, my, mz)` so that it is recognised as a support. The same goes for `applied` torques.
+
 ## Gravity and g-loads
 
 A mass load starts everywhere inside the material, not on a surface. OLOAD does not tell the two
@@ -119,7 +151,9 @@ Measured with 2 cores and 8 GB of memory, on a synthetic model (base plate, seve
 
 Reading the OP2 and the mesh comes on top of this.
 
-Supported solids: CTETRA (4, 10), CPENTA (6, 15), CHEXA (8, 20). Shells and beams are not traced.
+Supported solids: CTETRA (4, 10), CPENTA (6, 15), CHEXA (8, 20). Shells, beams,
+springs and RBEs are not traced inside: lines jump through them to the next solid, for example through a
+bearing made of RBE - CBUSH - RBE. Include these elements in `elements` and their rows in `gpf`.
 
 ## Examples
 
@@ -128,6 +162,7 @@ Run from `examples/`:
 - `example_indeterminate.py`: beam on three supports, one with a gap that closes under load
 - `example_3d.py`, `casting_tools.py`: casting with uneven supports, and all the design tools
 - `example_bracket.py`, `bracket_study.py`: 10 kg on a ribbed bracket with five preloaded bolts
+- `example_gearbox.py`: two bevel gear pairs and three shafts, force and torque
 - `example_house.py`: two-storey timber-frame house under snow, floor load, weight and wind
 - `example_manifold.py`, `manifold_lines.py`: exhaust manifold heated and cooled on a cylinder head, with slip
 
@@ -150,4 +185,4 @@ be close to zero. `ustar()` and `stiffening_value()` do not apply to thermal loa
 - Tangent U* needs a symmetric stiffness matrix. Check it against a real nonlinear step first.
 - The large models above are synthetic (one linear body, no contact). `flow()`, `paths()`, `write_vtk()` and `loadpath_tools.py` still use Python dicts and suit small models only.
 - There is no reader for .nas or .op2 files here: the arrays must come from your own parser.
-- Comparing two designs needs the same mesh numbering, apart from added or removed elements.
+- `minus()` and `moved()` need the same mesh numbering in both models, apart from added or removed elements. `view_compare()` does not.

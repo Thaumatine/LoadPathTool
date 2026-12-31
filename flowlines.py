@@ -65,18 +65,31 @@ def tets(ff):
     return ff.mesh.tets
 
 
+class Torque:
+    """Use as `direction` to follow the torque about an axis instead of a force."""
+    def __init__(self, point, axis): self.point, self.axis = np.asarray(point, float), np.asarray(axis, float) / np.linalg.norm(axis)
+
+
 class FlowField:
-    """The flow of the force along `direction`.
+    """The flow of the force along `direction`, or of the torque if direction = Torque(point, axis).
+    Both are conserved in every element and at every node.
+
+    shafts = property ids of shafts and gears. A force line in a twisted shaft runs like a
+    corkscrew: true, but it says nothing about the way to the bearings. In these parts the lines
+    take the shortest way instead. The force through every cross-section and into every
+    bearing stays exact; only the route inside the shaft is simplified. Use Torque to see the torque.
 
     X, T, V, nbr, row   see Tets
     q      force leaving through each face
     src    force that starts inside each tet (gravity, g-load)
     """
-    def __init__(self, ff, direction):
-        d = np.asarray(direction, float); d = d / np.linalg.norm(d); self.ff, self.d = ff, d; m = ff.mesh; g = tets(ff)
+    def __init__(self, ff, direction, shafts=()):
+        m = ff.mesh; g = tets(ff); self.ff = ff; self.torque = isinstance(direction, Torque); self.calm = np.isin(m.part, list(shafts))
+        if self.torque: t = direction; self.d = t.axis; self.along = lambda n, F: np.einsum("ij,ij->i", F, np.cross(t.axis, m.X[n] - t.point))
+        else: d = np.asarray(direction, float); self.d = d = d / np.linalg.norm(d); self.along = lambda n, F: np.asarray(F, float) @ d
         self.X, self.T, self.V, self.nbr, self.row, self.size, self.nodes_of, self._area = g.X, g.T, g.V, g.nbr, g.row, g.size, g.nodes_of, g.area; X, T, nt = g.X, g.T, len(g.T)
         # start: mean stress of the two elements at each face
-        Je = ff._element_vectors(d); evol = np.bincount(self.row, self.V, len(m.eid)); Je /= np.where(evol > 0, evol, 1)[:, None]
+        Je = ff._element_vectors(self.along); Je[self.calm] = 0; evol = np.bincount(self.row, self.V, len(m.eid)); Je /= np.where(evol > 0, evol, 1)[:, None]
         q = self.q = np.zeros(4 * nt); W = np.zeros(4 * nt)
         for s in blocks(nt, 500_000):
             f = np.arange(4 * s.start, 4 * s.stop); b = self.nbr[f]; f = f[b > f]; b = self.nbr[f]; ta, tb = f // 4, b // 4; A = self._area(f)
@@ -85,7 +98,7 @@ class FlowField:
         del Je
         self._boundary(evol)
         n_in = np.zeros(len(m.eid))                               # self-balancing states have no load to compare with
-        for _, e, F in ff.gpf_blocks(): n_in += np.bincount(e, np.abs(F @ d) / 2, len(n_in))
+        for n, e, F in ff.gpf_blocks(): n_in += np.bincount(e, np.abs(self.along(n, F)) / 2, len(n_in))
         out = self.nbr < 0; self.ref = ref = max(np.abs(q[out]).sum() / 2, np.abs(self.src).sum(), n_in.max(initial=0), 1e-300)
         if self.lost > 1e-6 * ref: warnings.warn(f"{self.lost:.3g} N acts on nodes inside the mesh and is not in the flow lines. "
                                                  "Gravity or a g-load: call mass_load() first. Bolt preload: subtract the preload step with minus()")
@@ -123,7 +136,7 @@ class FlowField:
     def _boundary(self, evol):
         """Nodal loads, reactions and contact forces as flow through the outer faces; mass loads as flow from inside."""
         ff, m = self.ff, self.ff.mesh; nn = len(m.nid); fo = np.flatnonzero(self.nbr < 0); F = self.nodes_of(fo); row = self.row[fo // 4]
-        self.kind, self.group = np.zeros(4 * len(self.T), np.int8), np.full(4 * len(self.T), -1, np.int32); area = np.linalg.norm(self._area(fo), axis=1)
+        self.kind, self.group = np.zeros(4 * len(self.T), np.int8), np.full(4 * len(self.T), -1, np.int32); self.first_joint = 2 ** 31; area = np.linalg.norm(self._area(fo), axis=1)
         face, node = [np.repeat(np.arange(len(fo)), 3)], [F.ravel()]; at = np.full(len(m.eid), -1)
         for typ, i, c in m.groups:                                # midside nodes on the outer faces
             if (typ, c.shape[1]) not in MIDS: continue
@@ -131,29 +144,62 @@ class FlowField:
             for n, (a, b) in enumerate(MIDS[typ, c.shape[1]]): h = np.flatnonzero(has(a) & has(b)); face.append(k[h]); node.append(C[h, CORNERS[typ] + n])
         face, node = np.concatenate(face), np.concatenate(node); count = np.bincount(face, minlength=len(fo)); self.lost = 0.
         def spread(n, v, kind, g=-1):                             # each node: to the faces that carry most of this load
-            act = np.zeros(nn, bool); act[n] = True; val = np.zeros(nn); np.add.at(val, n, v); k = np.flatnonzero(act[node]); f, p = face[k], node[k]
+            act = np.zeros(nn, bool); act[n] = True; val, kn, gn = np.zeros(nn), np.zeros(nn, np.int8), np.zeros(nn, np.int32); np.add.at(val, n, v); kn[n] = kind; gn[n] = g; k = np.flatnonzero(act[node]); f, p = face[k], node[k]
             h = np.bincount(f, minlength=len(fo))[f] / count[f]; top = np.zeros(nn); np.maximum.at(top, p, h); k = h > top[p] - 1e-9; f, p = f[k], p[k]
-            tot = np.bincount(p, area[f], nn); self.q[fo] -= np.bincount(f, area[f] / tot[p] * val[p], len(fo)); self.kind[fo[f]] = kind; self.group[fo[f]] = g
+            tot = np.bincount(p, area[f], nn); self.q[fo] -= np.bincount(f, area[f] / tot[p] * val[p], len(fo)); self.kind[fo[f]] = kn[p]; self.group[fo[f]] = gn[p]
             self.lost += np.abs(val[act & (tot == 0)]).sum()
-        solid, held = np.zeros(nn, bool), np.zeros(nn, bool)      # a load, mass or support may sit on the free node of an RBE
-        for typ, _, c in m.groups:
-            if typ in FACES: solid[c] = True
-        g, rn, rf = ff.rows("link"); k = np.any(rf != 0, axis=1); g, rn, rf = g[k], m.node(rn[k]), rf[k] @ self.d; names, g = np.unique(g, return_inverse=True); g = g.ravel()
+        solid, calm = np.zeros(nn, bool), np.zeros(nn, bool)
+        for typ, i, c in m.groups:
+            if typ in FACES: solid[c] = True; calm[c[self.calm[i]]] = True
+        g, rn, rf = ff.rows("link"); rn = m.node(rn); names, g = np.unique(g, return_inverse=True); g = g.ravel(); f = self.along(rn, rf); rigid = np.zeros(len(names), bool); rigid[g[~solid[rn]]] = True
+        known = np.zeros(nn, bool); known[rn] = True
         for name, kind in (("app", LOAD), ("spc", SUPPORT), ("body", INSIDE)):
-            n, f = ff.nodal(name); k = np.any(f != 0, axis=1); n, f = n[k], f[k] @ self.d; k = solid[n]
-            if kind != INSIDE: spread(n[k], f[k], kind)
-            if kind == SUPPORT: held[n[~k]] = True
-            self.lost += np.abs(f[~k & ~np.isin(n, rn)]).sum()
-        for i in range(len(names)):                               # forces from such a node enter where the RBE holds the solid
-            n, f = rn[g == i], rf[g == i]; k = solid[n]; spread(n[k], f[k], LINK if k.all() else SUPPORT if held[n].any() else LOAD, i if k.all() else -1)
+            n, F_ = ff.nodal(name); k = np.any(F_ != 0, axis=1); n, v = n[k], self.along(n[k], F_[k]); k = solid[n]
+            if kind != INSIDE: spread(n[k], v[k], kind)
+            self.lost += np.abs(v[~k & ~known[n]]).sum()
+        k = np.any(rf != 0, axis=1)
+        for i in np.flatnonzero(~rigid): h = (g == i) & k; spread(rn[h], self._net(f[h]), LINK, i)      # contact
+        self._joints(spread, solid, calm, g, rn, f, rigid)
         self.src = np.zeros(len(self.T)); n, f = ff.nodal("body")
         if len(n):                                                # to the elements around the node, by volume
-            val, w, e = np.zeros(nn), np.zeros(nn), np.zeros(len(m.eid)); val[n] = f @ self.d; G = [g for g in m.groups if g[0] in FACES]
+            val, w, e = np.zeros(nn), np.zeros(nn), np.zeros(len(m.eid)); val[n] = self.along(n, f); G = [g for g in m.groups if g[0] in FACES]
             for _, i, c in G:
                 for j in range(c.shape[1]): w += np.bincount(c[:, j], evol[i], nn)
             for _, i, c in G:
                 for j in range(c.shape[1]): e[i] += evol[i] * val[c[:, j]] / w[c[:, j]]
             self.src = e[self.row] * self.V / evol[self.row]
+
+    def _net(self, v):
+        """In a torque field a bearing passes next to nothing on, although its single nodes push both ways."""
+        return np.full(len(v), v.mean()) if self.torque and len(v) and abs(v.sum()) < .2 * np.abs(v).sum() else v
+
+    def _joints(self, spread, solid, calm, g, rn, f, rigid):
+        """RBEs, springs, beams and shells between or on the solids. What hangs together without solids is one
+        joint. A joint with a support or a load on it is where lines end or start; through any other
+        joint, such as a bearing made of RBE - spring - RBE, they pass on to the next solid."""
+        ff, m = self.ff, self.ff.mesh; ne, ng = len(m.eid), len(rigid); soft = np.zeros(ne, bool); I, J = [], []; k = ~solid[rn]; I.append(ne + g[k]); J.append(rn[k])
+        for typ, i, c in m.groups:
+            if typ not in FACES:
+                soft[i] = True
+                for j in range(c.shape[1]): h = ~solid[c[:, j]]; I.append(i[h]); J.append(c[h, j])
+        if not soft.any() and not rigid.any(): return
+        I, J = np.concatenate(I), np.concatenate(J); node, J = np.unique(J, return_inverse=True); n = ne + ng + len(node); _, comp = connected_components(sp.csr_matrix((np.ones(len(I), np.int8), (I, ne + ng + J.ravel())), (n, n)), False)
+        flag = lambda marked: np.isin(np.arange(comp.max() + 1), comp[ne + ng:][marked[node]]); listed = np.zeros(len(m.nid), bool); listed[m.node(ff.rows("spc")[0])] = True
+        held, pushed = flag(self._free_nodes("spc")), flag(self._free_nodes("app") | self._free_nodes("body")); held |= flag(listed) & ~pushed; N, V, G = [], [], []
+        size = np.bincount(comp[np.r_[np.flatnonzero(soft), ne + np.flatnonzero(rigid)]], minlength=len(held)); kind = np.where(held, SUPPORT, np.where(pushed | (size < 2), LOAD, LINK))
+        for i in np.flatnonzero(rigid):
+            k = np.flatnonzero((g == i) & solid[rn]); v = self._net(f[k]); c = comp[ne + i]
+            if len(k) and (kind[c] == LINK or self.calm.any() and calm[rn[k]].all()): v = np.full(len(k), v.mean())      # the couple belongs to the moment or torque, not to the force
+            k = k[v != 0]; N.append(rn[k]); V.append(v[v != 0]); G.append(np.full(len(k), c))
+        if soft.any():
+            for n, e, F in ff.gpf_blocks(): k = np.flatnonzero(soft[e] & solid[n]); k = k[np.any(F[k] != 0, axis=1)]; N.append(n[k]); V.append(self.along(n[k], F[k])); G.append(comp[e[k]])
+        N, V, G = np.concatenate(N), np.concatenate(V), np.concatenate(G); self.first_joint = ng; spread(N, V, kind[G], ng + G)
+
+    def _free_nodes(self, name):
+        """Nodes with a force or a moment in this table."""
+        m = self.ff.mesh; out = np.zeros(len(m.nid), bool); n, F = self.ff.nodal(name); out[n[np.any(F != 0, axis=1)]] = True; t = self.ff.turn[name]
+        if t: out[m.node(np.array(list(t)))] = True
+        return out
 
     def _entry(self):
         self.tree = {}; f = np.flatnonzero(self.kind == LINK); tiny = 1e-12 * np.abs(self.q).max()
@@ -166,6 +212,10 @@ class FlowField:
     def entering(self, kind):
         """Total force entering through LOAD or SUPPORT faces, or starting INSIDE (mass loads)."""
         return float(np.maximum(self.src, 0).sum() if kind == INSIDE else -self.q[(self.kind == kind) & (self.q < 0)].sum())
+
+    def inflow(self):
+        """All that enters through outer faces, whatever the source."""
+        return float(-self.q[(self.nbr < 0) & (self.q < 0)].sum())
 
     def seeds_loops(self, n, rng=0):
         """n points spread by flux x volume, for force that only circulates inside."""
@@ -180,6 +230,11 @@ class FlowField:
         """n points on the loaded surface, one per equal share of the force."""
         f = np.flatnonzero((self.kind == LOAD) & (self.q < 0)); r = np.random.default_rng(rng)
         if not len(f): raise ValueError("No load enters along this direction: seed from elements instead")
+        return self._on_faces(f[np.lexsort(np.round(self.X[self.nodes_of(f)].mean(1), 6).T)], n, r, r.random(n))
+
+    def seeds_all(self, n, rng=0):
+        """n points on all outer faces where something enters: loads, supports and one-sided contact."""
+        f = np.flatnonzero((self.nbr < 0) & (self.q < -1e-9 * np.abs(self.q).max())); r = np.random.default_rng(rng)
         return self._on_faces(f[np.lexsort(np.round(self.X[self.nodes_of(f)].mean(1), 6).T)], n, r, r.random(n))
 
     def seeds_support(self, force_per_line, rng=0):
@@ -241,7 +296,7 @@ class FlowField:
         if (sign, g) not in self.tree: return
         faces, tree = self.tree[sign, g]; k = min(24, len(faces)); _, j = tree.query(x, k=k); c = faces[j.reshape(len(a), k)]
         b = _closest(self.X[self.nodes_of(c)], x[:, None]); gap = np.linalg.norm(np.einsum("nkj,nkji->nki", b, self.X[self.nodes_of(c)]) - x[:, None], axis=2)
-        gap[np.einsum("nki,ni->nk", self._area(c), self._area(f)) > 0] = np.inf; j = gap.argmin(1); m = np.arange(len(a)); ok = np.isfinite(gap[m, j]); a, c, b = a[ok], c[m, j][ok], b[m, j][ok]
+        gap[(np.einsum("nki,ni->nk", self._area(c), self._area(f)) > 0) & (g < self.first_joint)] = np.inf; j = gap.argmin(1); m = np.arange(len(a)); ok = np.isfinite(gap[m, j]); a, c, b = a[ok], c[m, j][ok], b[m, j][ok]
         end[a] = -1; tet[a] = c // 4; lam[a] = 0; lam[a[:, None], OPP[c % 4]] = .95 * b + .05 * r.dirichlet(np.ones(3), len(a))      # just off the face edge
 
     def section_flow(self, point, normal, elements=None):
