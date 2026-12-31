@@ -22,7 +22,7 @@ from shafts import shaft_torque
 
 BLUES = LinearSegmentedColormap.from_list("ff", ["#b7d3f6", "#2a78d6", "#0d366b"])
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-NAME = "Flux |J|/V (MPa)"
+NAME = "Flow density (MPa)"
 
 
 def skin(ff):
@@ -117,26 +117,63 @@ def line_radius(L, w, size):
     return .022 * size / np.sqrt(max(n, 1))
 
 
+def glass(p, ff, focus=None, colours=None, show=None, cut=None, opacity=.14):
+    """The parts as tinted glass. focus = property ids: the other parts are fainter. show = property ids to draw.
+    Returns points to frame the picture with."""
+    X = []
+    for part, s in skin(ff).items():
+        if show is not None and part not in show: continue
+        near = focus is None or part in focus; o = [0, 0, 0]
+        if cut:
+            o["xyz".index(cut[0])] = cut[1]; rim = s.slice(cut[0], origin=o); s = s.clip(cut[0], origin=o, invert=False)
+            if rim.n_points: p.add_mesh(rim, color="#0b0b0b", line_width=3, lighting=False)
+        if not s.n_points: continue
+        edges = s.extract_feature_edges(40, boundary_edges=False, manifold_edges=False, non_manifold_edges=False); col = (colours or {}).get(part); X.append(s.points[::max(1, s.n_points // 5000)])
+        s = s.compute_normals(consistent_normals=True, auto_orient_normals=True, split_vertices=True, feature_angle=35)
+        p.add_mesh(s, color=col or "#c3c8cf", opacity=opacity * (1.5 if col else 1) if near else .4 * opacity, smooth_shading=True, specular=.4, specular_power=18, ambient=.3, show_scalar_bar=False)
+        if edges.n_points: p.add_mesh(edges, color="#7b828c" if near else "#b9bdc3", line_width=1.5 if near else 1, lighting=False)
+    if not X: raise ValueError(f"Nothing to draw: no solid parts with property id {show}")
+    return np.vstack(X)
+
+
+def finish(p, camera, title, screenshot, own, X, low=.05):
+    """Frame the picture and show or save it. camera = viewing direction such as (1, -1, .5), a PyVista
+    camera position, or None. X = points that must be in the picture, low = free strip at the bottom."""
+    if title: p.add_text(title, font_size=14, color="#0b0b0b", position="upper_left")
+    if camera is None or np.size(camera) == 3 and not isinstance(camera, str):
+        v = np.array((.62, -.85, .42) if camera is None else camera, float); v /= np.linalg.norm(v); up = np.array([0, 1., 0] if abs(v[2]) > .98 else [0, 0, 1.]); r = np.cross(up, v); r /= np.linalg.norm(r); up = np.cross(v, r)
+        Q = X @ np.array([r, up, v]).T; mid = (Q.min(0) + Q.max(0)) / 2; W, H = p.window_size; a = p.renderer.GetViewport(); ratio = (a[2] - a[0]) * W / ((a[3] - a[1]) * H); t = np.tan(np.radians(p.camera.view_angle / 2)); high = .09
+        for _ in range(20):                                       # the closest distance at which every point fits, then centre again
+            D = Q - mid; dist = max((np.abs(D[:, 0]) / (t * ratio * .94) + D[:, 2]).max(), (np.abs(D[:, 1]) / (t * (1 - low - high)) + D[:, 2]).max())
+            y, x = D[:, 1] / (dist - D[:, 2]), D[:, 0] / (dist - D[:, 2]); mid[:2] += np.array([x.max() + x.min(), y.max() + y.min()]) / 2 * dist
+        mid[1] += t * dist * (high - low); c = mid @ np.array([r, up, v]); camera = [tuple(c + v * dist), tuple(c), tuple(up)]
+    p.camera_position = camera; p.renderer.ResetCameraClippingRange()
+    if not own: return
+    if screenshot: p.enable_depth_peeling(8); p.enable_anti_aliasing("ssaa"); p.show(screenshot=screenshot); return
+    p.add_key_event("k", lambda: keep(p)); p.add_text("k: keep this picture", font_size=8, color="#8a8984", position="lower_left", name="hint"); p.show()
+
+
+def keep(p, name="loadpath"):
+    """Save the picture as it stands on the screen and print its camera, to use again as camera=."""
+    import glob
+    p.remove_actor("hint", render=False); file = f"{name}_{len(glob.glob(name + '_*.png')) + 1}.png"; p.screenshot(file, scale=2); print(f"{file}   camera={[tuple(round(float(x), 1) for x in v) for v in p.camera_position]}")
+
+
 def view(ff, direction, n=100, seed_elements=None, cut=None, color_by="flux", radius=None, clim=None, title=None,
-         screenshot=None, plotter=None, camera=None, part_colors=None, lines=None, branches=None, shafts=()):
+         screenshot=None, plotter=None, camera=None, part_colors=None, lines=None, branches=None, shafts=(), show=None):
     """Flow lines in a see-through body. cut=("x"|"y"|"z", value) shows only the half
     beyond that plane. color_by: "flux" or "end" (part the line ends in). With branches =
     branches(ff), lines are coloured by branch and labelled with its share of the load.
-    Fewer lines (n) carry more force each and are drawn thicker; radius= sets it by hand."""
-    L, w = lines or flow_lines(ff, direction, n, seed_elements, branches=branches, shafts=shafts); parts = skin(ff); by = "branch" if branches else "end_part" if color_by == "end" else None
-    p = plotter or pv.Plotter(off_screen=screenshot is not None, window_size=(1400, 1000)); p.set_background("#fcfcfb")
+    Fewer lines (n) carry more force each and are drawn thicker; radius= sets it by hand.
+    show = property ids of the parts to draw (default all); lines are drawn everywhere.
+    camera = viewing direction such as (1, -1, .5) or a full PyVista camera position. In the
+    window, k saves the picture and prints the camera."""
+    L, w = lines or flow_lines(ff, direction, n, seed_elements, branches=branches, shafts=shafts); by = "branch" if branches else "end_part" if color_by == "end" else None
+    p = plotter or pv.Plotter(off_screen=screenshot is not None, window_size=(1600, 1150)); p.set_background("#ffffff")
     size = tets(ff).size; o = [0, 0, 0]; thick = radius or line_radius(L, w, size)
     if cut: o["xyz".index(cut[0])] = cut[1]
     ends = range(len(branches.rows)) if branches else sorted({l["end_part"] for l in L} | held_parts(ff), key=str); hue = {e: SERIES[i % len(SERIES)] for i, e in enumerate(ends)}
-    for part, s in parts.items():
-        s = s.compute_normals(consistent_normals=True, auto_orient_normals=True, split_vertices=False)
-        if cut:
-            rim = s.slice(cut[0], origin=o); s = s.clip(cut[0], origin=o, invert=False)
-            if rim.n_points: p.add_mesh(rim, color="#0b0b0b", line_width=3, lighting=False)
-        e = s.extract_feature_edges(40, boundary_edges=False, manifold_edges=False, non_manifold_edges=False)
-        col = (part_colors or {}).get(part) or (hue.get(part) if by == "end_part" else None)
-        if s.n_points: p.add_mesh(s, color=col or "#b9b8b3", opacity=.16 if col else .06, lighting=False, show_scalar_bar=False)
-        if e.n_points: p.add_mesh(e, color="#8a8984", line_width=1.5, lighting=False)
+    X = glass(p, ff, None, {**(hue if by == "end_part" else {}), **(part_colors or {})}, show, cut)
     groups = {}
     for l in L: groups.setdefault(l[by] if by else 0, []).append(l)
     if clim is None and L: clim = (0, float(np.percentile(np.concatenate([l["flux"] for l in L]), 97)))
@@ -156,36 +193,17 @@ def view(ff, direction, n=100, seed_elements=None, cut=None, color_by="flux", ra
         if by: p.add_mesh(tube, color=hue.get(k, "#8a8984"), ambient=.4, diffuse=.7)
         else:
             p.add_mesh(tube, scalars=NAME, cmap=BLUES, clim=clim, ambient=.45, diffuse=.6,
-                       scalar_bar_args=dict(title=NAME + " " * p.renderers.active_index, color="#0b0b0b", vertical=False, n_labels=4, fmt="%.2g" if clim and clim[1] < 10 else "%.0f",
-                                            position_x=.25, position_y=.03, width=.5, height=.07, title_font_size=24, label_font_size=22))
+                       scalar_bar_args=dict(title=NAME + " " * p.renderers.active_index, color="#0b0b0b", vertical=False, n_labels=2, fmt="%.2g" if clim and clim[1] < 10 else "%.0f",
+                                            position_x=.68, position_y=.02, width=.3, height=.07, title_font_size=22, label_font_size=20))
     if branches:
         tag = lambda r: f"{100 * r['share']:.0f} %" if np.isfinite(r["share"]) else f"{np.linalg.norm(r['force']):.3g} N"
         p.add_point_labels(np.array([r["centre"] for r in branches.rows]), [tag(r) for r in branches.rows], font_size=26, text_color="#0b0b0b", shape_color="#fcfcfb",
                            shape_opacity=.85, show_points=False, always_visible=True)
     note = f"each line = {w:.0f} N" if w >= 100 else f"each line = {w:.3g} N" if np.isfinite(w) else "closed loops: route only, not amount"
-    p.add_text("\n".join(x for x in (title, note) if x), font_size=14, color="#0b0b0b", position="upper_left")
-    p.camera_position = camera or "iso"
-    if plotter is None: p.show(screenshot=screenshot) if screenshot else p.show()
-    return p
+    finish(p, camera, "\n".join(x for x in (title, note) if x), screenshot, plotter is None, X, .05 if by else .11); return p
 
 
 # ---------- pictures for a report ----------
-def glass(p, ff, focus=None):
-    """The parts as tinted glass; with focus (property ids) the other parts are fainter."""
-    for part, s in skin(ff).items():
-        edges = s.extract_feature_edges(40, boundary_edges=False, manifold_edges=False, non_manifold_edges=False); near = focus is None or part in focus
-        s = s.compute_normals(consistent_normals=True, auto_orient_normals=True, split_vertices=True, feature_angle=35)
-        p.add_mesh(s, color="#c3c8cf", opacity=.2 if near else .07, smooth_shading=True, specular=.4, specular_power=18, ambient=.25, show_scalar_bar=False)
-        if edges.n_points: p.add_mesh(edges, color="#6f7782" if near else "#b4b8be", line_width=1.6 if near else 1, lighting=False)
-
-
-def finish(p, camera, title, screenshot, own):
-    if title: p.add_text(title, font_size=14, color="#0b0b0b", position="upper_left")
-    p.camera_position = camera or "iso"
-    if camera is None: p.reset_camera()
-    if own: p.enable_anti_aliasing("ssaa"); p.show(screenshot=screenshot) if screenshot else p.show()
-
-
 def tube(p, x, radius, colour):
     """A smooth tube through points x."""
     s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(x, axis=0), axis=1))]; k = np.r_[True, np.diff(s) > 1e-6 * s[-1]]; s, x = s[k], x[k]; t = np.linspace(0, s[-1], 14)
@@ -220,7 +238,7 @@ def branch_path(F, b, i, n=150):
     u = np.linspace(0, 1, 40); Q = np.array([x[np.rint(u * (len(x) - 1)).astype(int)] for x in P]); return P[int(np.linalg.norm(Q - np.median(Q, axis=0), axis=2).mean(1).argmin())]
 
 
-def view_summary(ff, branches=None, field=None, shafts=(), load=None, colours=None, before=None, title=None, camera=None, plotter=None, screenshot=None):
+def view_summary(ff, branches=None, field=None, shafts=(), load=None, colours=None, before=None, title=None, camera=None, plotter=None, screenshot=None, show=None):
     """One tube per branch: its thickness follows the force in the branch, its route is the
     middle one of the flow lines through that branch. Arrows show the load and the reactions. A pulled
     branch has its arrow pointing the other way and a minus sign.
@@ -228,7 +246,7 @@ def view_summary(ff, branches=None, field=None, shafts=(), load=None, colours=No
     b = branches or find_branches(ff)
     if b.d is None: raise ValueError("No net load to share out: give a direction, view_summary(ff, branches(ff, (1, 0, 0)))")
     F = field or FlowField(ff, b.d, shafts); size = F.size; load = load or (max(abs(r["along"]) for r in b.rows) if b.free else abs(b.load @ b.d)); colours = colours or range(len(b.rows))
-    p = plotter or pv.Plotter(off_screen=screenshot is not None, window_size=(1400, 1000)); p.set_background("#ffffff"); glass(p, ff); text = []; d = b.d; thick = lambda f: .027 * size * np.sqrt(abs(f) / load)
+    p = plotter or pv.Plotter(off_screen=screenshot is not None, window_size=(1600, 1150)); p.set_background("#ffffff"); X = glass(p, ff, show=show); text = []; d = b.d; thick = lambda f: .027 * size * np.sqrt(abs(f) / load)
     for i, (r, c) in enumerate(zip(b.rows, colours)):
         f = r["along"]; up = f < 0; rad = max(thick(f), .0012 * size); hue = SERIES[c % len(SERIES)]; long = .05 * size + 2 * rad; x = branch_path(F, b, i)
         if x is not None: tube(p, x, rad, hue)
@@ -239,7 +257,7 @@ def view_summary(ff, branches=None, field=None, shafts=(), load=None, colours=No
         w = [np.concatenate(x) for x in zip(*((n, np.linalg.norm(q, axis=1)) for n, q in (ff.nodal("app"), ff.nodal("body"))))]; k = w[0].astype(int); X = ff.mesh.X[k]; c = w[1] @ X / w[1].sum()
         if len(ff.rows("body")[0]): c = c - d * max(0, ((F.X[F.T[:, 0]] - c) @ -d).max())             # a mass load: arrow outside the part
         arrow(p, c - d * .01 * size, d, .11 * size, .017 * size, "#2b2f36"); text.append((c - d * .16 * size, "Load " + newtons(load if before is None else abs(b.load @ d))))
-    labels(p, text); finish(p, camera, title, screenshot, plotter is None); return p
+    labels(p, text); at = np.array([x for x, _ in text]); finish(p, camera, title, screenshot, plotter is None, np.vstack([X, at + .05 * size * b.d, at - .05 * size * b.d])); return p
 
 
 def match(a, b):
@@ -247,18 +265,18 @@ def match(a, b):
     A, B = (np.array([r["centre"] for r in x.rows]) for x in (a, b)); D = np.linalg.norm(A[:, None] - B[None], axis=2); return {int(j): int(i) for i, j in zip(*linear_sum_assignment(D))}
 
 
-def view_compare(before, after, direction=None, names=("Before", "After"), shafts=(), camera=None, screenshot=None, branches=None):
+def view_compare(before, after, direction=None, names=("Before", "After"), shafts=(), camera=None, screenshot=None, branches=None, show=None):
     """Two designs side by side: same camera, colours and thickness scale. The labels on the right
     show the share before and after. Returns the plotter and [(share before, share after)] per branch."""
     a, b = branches or (find_branches(before, direction), find_branches(after, direction)); same = match(a, b); new = iter(range(len(a.rows), 99)); colours = [same[j] if j in same else next(new) for j in range(len(b.rows))]
     p = pv.Plotter(off_screen=screenshot is not None, shape=(1, 2), window_size=(2000, 1000), border=False); load = abs(a.load @ a.d); top = lambda x: max(abs(r["share"]) for r in x.rows); old = {i: r["share"] for i, r in enumerate(a.rows)}
-    p.subplot(0, 0); view_summary(before, a, shafts=shafts, load=load, title=f"{names[0]}: largest share {100 * top(a):.0f} %", camera=camera, plotter=p)
-    p.subplot(0, 1); view_summary(after, b, shafts=shafts, load=load, colours=colours, before=old, title=f"{names[1]}: largest share {100 * top(b):.0f} %", camera=camera, plotter=p); p.link_views()
-    p.enable_anti_aliasing("ssaa"); p.show(screenshot=screenshot) if screenshot else p.show(); now = {c: r["share"] for c, r in zip(colours, b.rows)}
+    p.subplot(0, 0); view_summary(before, a, shafts=shafts, load=load, title=f"{names[0]}: largest share {100 * top(a):.0f} %", camera=camera, plotter=p, show=show)
+    camera = camera or p.camera_position; p.subplot(0, 1); view_summary(after, b, shafts=shafts, load=load, colours=colours, before=old, title=f"{names[1]}: largest share {100 * top(b):.0f} %", camera=camera, plotter=p, show=show); p.link_views()
+    finish(p, p.camera_position, None, screenshot, True, None); now = {c: r["share"] for c, r in zip(colours, b.rows)}
     return p, [(old.get(c, 0.), now.get(c, 0.)) for c in sorted(old.keys() | now.keys())]
 
 
-def view_torque(ff, shafts, n=40, axes=None, unit=("Nm", 1e-3), title=None, camera=None, plotter=None, screenshot=None):
+def view_torque(ff, shafts, n=40, axes=None, unit=("Nm", 1e-3), title=None, camera=None, plotter=None, screenshot=None, show=None):
     """Torque lines through every shaft. shafts = {name: [property ids of the shaft and its gears]};
     axes = {name: (point, direction)} where the axis cannot be found from the shape.
 
@@ -266,7 +284,7 @@ def view_torque(ff, shafts, n=40, axes=None, unit=("Nm", 1e-3), title=None, came
     so a slow shaft with more torque looks thicker. Without losses each line is also the same
     share of the power in all shafts of a gear train. unit = (name, factor) from force x length."""
     T = {k: shaft_torque(ff, v, k, (axes or {}).get(k)) for k, v in shafts.items()}; top = max(t.peak for t in T.values()); size = tets(ff).size; text = []
-    p = plotter or pv.Plotter(off_screen=screenshot is not None, window_size=(1400, 1000)); p.set_background("#ffffff"); glass(p, ff, {x for v in shafts.values() for x in v})
+    p = plotter or pv.Plotter(off_screen=screenshot is not None, window_size=(1600, 1150)); p.set_background("#ffffff"); X = glass(p, ff, {x for v in shafts.values() for x in v}, show=show, opacity=.18)
     for i, (name, t) in enumerate(T.items()):
         print(t)
         if t.peak < 1e-6 * top: continue
@@ -276,4 +294,4 @@ def view_torque(ff, shafts, n=40, axes=None, unit=("Nm", 1e-3), title=None, came
             if len(x) > 2: p.add_mesh(pv.lines_from_points(x).tube(radius=.022 * size / np.sqrt(n) * np.sqrt(t.peak / top)), color=SERIES[i % len(SERIES)], ambient=.4, diffuse=.7)
         side = np.cross(t.axis, np.cross([0, 0, 1.], t.axis)); side = side / np.linalg.norm(side) if np.linalg.norm(side) > .1 else np.array([1., 0, 0])
         text.append((t.point + t.at * t.axis + 1.15 * t.radius * side, f"{name}\n{t.peak * unit[1]:.4g} {unit[0]}"))
-    labels(p, text, 22); finish(p, camera, title, screenshot, plotter is None); return p
+    labels(p, text, 22); finish(p, camera, title, screenshot, plotter is None, np.vstack([X, *(x for x, _ in text)])); return p

@@ -84,7 +84,13 @@ the total force of that view: to compare two load cases, set `radius=` by hand.
   scale, and writes the old share next to the new one. Branches are paired by position, so the
   meshes may differ.
 
-All views take `screenshot="name.png"`, and `camera=` as in PyVista.
+All views (`view`, `view_summary`, `view_compare`, `view_torque`) are PyVista:
+
+- Without `screenshot="name.png"` they open a window. Turn the model, then press **k** to save the picture
+  in double resolution and print its camera.
+- `camera=(1, -1, .5)` looks from that side and fits the model in the frame. A printed camera works too, so
+  the next model can be shown from exactly the same place.
+- `show=[1, 4]` draws only these property ids, which helps in a large assembly. The lines are always drawn everywhere.
 
 ## Shafts, gears and torque
 
