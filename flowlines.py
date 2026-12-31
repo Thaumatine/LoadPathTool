@@ -185,7 +185,9 @@ class FlowField:
         if not soft.any() and not rigid.any(): return
         I, J = np.concatenate(I), np.concatenate(J); node, J = np.unique(J, return_inverse=True); n = ne + ng + len(node); _, comp = connected_components(sp.csr_matrix((np.ones(len(I), np.int8), (I, ne + ng + J.ravel())), (n, n)), False)
         flag = lambda marked: np.isin(np.arange(comp.max() + 1), comp[ne + ng:][marked[node]]); listed = np.zeros(len(m.nid), bool); listed[m.node(ff.rows("spc")[0])] = True
-        held, pushed = flag(self._free_nodes("spc")), flag(self._free_nodes("app") | self._free_nodes("body")); held |= flag(listed) & ~pushed; N, V, G = [], [], []
+        total = lambda x: np.bincount(comp[ne + ng:], x[node], comp.max() + 1); (hf, hm), (pf, pm), (bf, _) = (map(total, self._free_nodes(t)) for t in ("spc", "app", "body")); pf = pf + bf
+        by_force = hf + pf > 1e-9 * max(hf.max(initial=0), pf.max(initial=0), 1e-300)      # thrust on a node whose rotation is held is a load for the force, a support for the torque
+        held, pushed = (np.where(by_force, hf, hm) > np.where(by_force, pf, pm)), (np.where(by_force, pf, pm) > 0); held |= flag(listed) & ~pushed; pushed &= ~held; N, V, G = [], [], []
         size = np.bincount(comp[np.r_[np.flatnonzero(soft), ne + np.flatnonzero(rigid)]], minlength=len(held)); kind = np.where(held, SUPPORT, np.where(pushed | (size < 2), LOAD, LINK))
         for i in np.flatnonzero(rigid):
             k = np.flatnonzero((g == i) & solid[rn]); v = self._net(f[k]); c = comp[ne + i]
@@ -196,10 +198,10 @@ class FlowField:
         N, V, G = np.concatenate(N), np.concatenate(V), np.concatenate(G); self.first_joint = ng; spread(N, V, kind[G], ng + G)
 
     def _free_nodes(self, name):
-        """Nodes with a force or a moment in this table."""
-        m = self.ff.mesh; out = np.zeros(len(m.nid), bool); n, F = self.ff.nodal(name); out[n[np.any(F != 0, axis=1)]] = True; t = self.ff.turn[name]
-        if t: out[m.node(np.array(list(t)))] = True
-        return out
+        """Size of force and moment per node in this table (in a torque field: torque and nothing)."""
+        m = self.ff.mesh; f, t = np.zeros(len(m.nid)), np.zeros(len(m.nid)); n, F = self.ff.nodal(name); f[n] = np.abs(self.along(n, F)) if self.torque else np.linalg.norm(F, axis=1)
+        for k, M in self.ff.turn[name].items(): (f if self.torque else t)[m.node(np.array([k]))[0]] += abs(M @ self.d) if self.torque else np.linalg.norm(M)
+        return f, t
 
     def _entry(self):
         self.tree = {}; f = np.flatnonzero(self.kind == LINK); tiny = 1e-12 * np.abs(self.q).max()
@@ -236,6 +238,12 @@ class FlowField:
         """n points on all outer faces where something enters: loads, supports and one-sided contact."""
         f = np.flatnonzero((self.nbr < 0) & (self.q < -1e-9 * np.abs(self.q).max())); r = np.random.default_rng(rng)
         return self._on_faces(f[np.lexsort(np.round(self.X[self.nodes_of(f)].mean(1), 6).T)], n, r, r.random(n))
+
+    def seeds_nodes(self, rows, n, rng=0):
+        """n points where the load on these nodes (rows in the mesh) enters, and the force that enters."""
+        f = np.flatnonzero((self.kind == LOAD) & (self.q < 0)); f = f[np.isin(self.nodes_of(f), rows).any(1)]; r = np.random.default_rng(rng)
+        if not len(f): return np.zeros(0, int), np.zeros((0, 4)), 0.
+        t, l, w = self._on_faces(f[np.lexsort(np.round(self.X[self.nodes_of(f)].mean(1), 6).T)], n, r, r.random(n)); return t, l, w * n
 
     def seeds_support(self, force_per_line, rng=0):
         """Points where a support PULLS force into the model (uplift, local bending)."""

@@ -25,10 +25,10 @@ SPEC = {1: ((A1 - F1, 150.), 10., [(A1 - F1, A1 + F1, lambda s: s * R1 / A1)], [
 
 
 class Gearbox:
-    def __init__(self, m=2, rings=1, step=6., springs=False):
+    def __init__(self, m=2, rings=1, step=6., springs=False, block=None):
         """m = elements along half a core side, rings = element layers from core to shaft surface, step = length of an element.
         springs: bearings as RBE3 - CBUSH - RBE3 instead of contact between shaft and housing."""
-        self.springs = springs
+        self.springs = springs; self.ties, self.extra = [], {}    # see example_drive.py
         self.xyz, self.els, self.key, self.pairs, self.fix = {}, {}, {}, [], set(); nt = 8 * m; self.nt = nt; self.loads = {}
         side = [(m, j) for j in range(-m, m)] + [(-j, m) for j in range(-m, m)] + [(-m, -j) for j in range(-m, m)] + [(j, -m) for j in range(-m, m)]      # core boundary, counter-clockwise
         shift = side.index((m, 0)); side = side[shift:] + side[:shift]
@@ -46,7 +46,7 @@ class Gearbox:
                 th = 2 * np.pi * t / nt; e = np.array([np.cos(th), np.sin(th)]); h = .52 * rs * np.array([i / m * (1 - .15 * (j / m) ** 2), j / m * (1 - .15 * (i / m) ** 2)])
                 if r <= rings: p = h + (rs * e - h) * r / rings
                 elif own == part: g = next(g for g in gears if g[0] - 1e-9 <= st[k] <= g[1] + 1e-9); q = (r - rings) / (rings + 1); p = e * (rs + (g[2](st[k]) - rs) * q)
-                else: q = (r - rings) / (rings + 1); p = e * rs * (1 - q) + q * 2.1 * rs * e / max(abs(e))
+                else: q = (r - rings) / (rings + 1); p = e * rs * (1 - q) + q * (block or 2.1 * rs) * e / max(abs(e))
                 return node((own, part, k, r if own == part or r > rings else rings, t), (st[k], *p))
             add = lambda pid, q: self.els.__setitem__(len(self.els) + 1, ("CHEXA", q, pid))
             for k in range(len(st) - 1):
@@ -70,6 +70,27 @@ class Gearbox:
                 end = len(st) - 1; self.key[part, "rbe"] = len(self.key) + 1; self.xyz[self.key[part, "rbe"]] = o + (st[-1] + 8) * a
                 self.rbe = getattr(self, "rbe", {}); self.rbe[part] = (self.key[part, "rbe"], [core(end, i, j) for i in range(-m, m + 1) for j in range(-m, m + 1)] + [ring(end, r, t) for r in range(1, rings + 1) for t in range(nt)])
 
+    def many_parts(self):
+        """Give gears, bearing races and bearing blocks their own property ids, and add bolts and a cover that
+        carry nothing: about 40 parts, as in a real gearbox. Call before solve(). Returns {id: name}."""
+        name = {}; ids = {}
+        def pid(text): return ids.setdefault(text, 100 + len(ids))
+        for e, (typ, nn, p) in list(self.els.items()):
+            x = np.mean([self.xyz[n] for n in nn], 0); own = p if p != HOUSING else min(SHAFTS, key=lambda q: (np.linalg.norm(np.cross(x - AXIS[q][0], AXIS[q][1])) > 2.2 * SPEC[q][1] * 1.42, not any(b[0] < (x - AXIS[q][0]) @ np.array(AXIS[q][1]) < b[1] for b in SPEC[q][3])))
+            o, a, _ = (np.array(v) for v in AXIS[own]); s = (x - o) @ a; rel = max(np.linalg.norm(np.cross(np.array(self.xyz[n]) - o, a)) for n in nn) / SPEC[own][1]
+            if p != HOUSING: text = SHAFTS[p] if rel < 1.01 else f"{SHAFTS[p]}, gear {1 + next(i for i, g in enumerate(SPEC[p][2]) if g[0] < s < g[1])}"
+            else: b = 1 + next(i for i, g in enumerate(SPEC[own][3]) if g[0] < s < g[1]); q = [n for n in nn]; r = min(np.linalg.norm(np.cross(np.array(self.xyz[n]) - o, a)) for n in q) / SPEC[own][1]; text = f"{SHAFTS[own]}, bearing {b}, " + ("inner race" if r < 1.01 else "outer race" if r < 1.6 else "block")
+            self.els[e] = (typ, nn, pid(text))
+        def box(lo, hi, text):
+            q = [np.where((S[i] + 1) / 2 > .5, hi, lo) for i in range(8)]; n = []
+            for x in q: self.key[text, len(self.key)] = len(self.key) + 1; k = len(self.key); self.xyz[k] = np.array(x, float); self.fix.add(k); n.append(k)
+            self.els[len(self.els) + 1] = ("CHEXA", n, pid(text))
+        for i in range(14): c = np.array([-150 + 24. * i, 62, 0 if i % 2 else 170]); box(c - [3, 12, 3], c + [3, 12, 3], f"bolt {i + 1}")
+        lo, hi, t = np.array([-175., -75, -45]), np.array([190., 75, 240]), 5.
+        for k in range(3):
+            for side in (0, 1): a, b = lo.copy(), hi.copy(); (b if side == 0 else a)[k] = lo[k] + t if side == 0 else hi[k] - t; box(a, b, "cover")
+        return {v: k for k, v in ids.items()}
+
     def forces(self):
         """{node: force}: tooth forces, equal and opposite in each mesh, in equilibrium on the vertical shaft."""
         F = {}; ft = T1 / R1
@@ -77,6 +98,7 @@ class Gearbox:
             n = np.array([out * np.sin(delta), 0, -np.cos(delta) if p == 1 else np.cos(delta)]); f = ft * (np.array([0, 1., 0]) + np.tan(ALPHA) * n)
             for part, k, v in ((p, i, f), (q, j, -f)):
                 for x in self.loads[part][k]: F[x] = F.get(x, 0) + v / len(self.loads[part][k])
+        for n, f in self.extra.items(): F[n] = F.get(n, 0) + np.array(f, float)
         return F
 
     def solve(self):
@@ -96,6 +118,9 @@ class Gearbox:
         for _, a, b, rad, ax in [] if self.springs else self.pairs:
             spring(a - 1, b - 1, rad, KB)
             if ax is not None: spring(a - 1, b - 1, np.array(ax), KB / 4)
+        for _, a, nodes, w in self.ties:                          # node a held to a point between other nodes
+            k, z = np.array([a, *nodes]) - 1, np.array([1., *-w]); B = KB * np.outer(z, z)
+            for j in range(3): d = 3 * k + j; r.append(np.repeat(d, len(d))); c.append(np.tile(d, len(d))); v.append(B.ravel())
         K = K + sp.csr_matrix((np.concatenate(v), (np.concatenate(r), np.concatenate(c))), K.shape); F = np.zeros((n, 3))
         for i, f in self.forces().items(): F[i - 1] += f
         slave = {}                                                # RBE2: end face follows the free node; its rotation about the shaft is held
@@ -116,6 +141,8 @@ class Gearbox:
             links += [(g + ", shaft RBE", s, *q), (g + ", housing RBE", h, *-q)]; self.els[len(self.els) + 1] = ("CBUSH", [s, h], 5); gpf += [(s, len(self.els), *-q), (h, len(self.els), *q)]
         for g, a, b, rad, ax in [] if self.springs else self.pairs:
             w = self.u[b - 1] - self.u[a - 1]; q = KB * rad * (rad @ w) + (KB / 4 * np.array(ax) * (np.array(ax) @ w) if ax is not None else 0); links += [(g, a, *q), (g, b, *-q)]; el[a - 1] += q; el[b - 1] -= q
+        for g, a, nodes, w in self.ties:
+            q = KB * (w @ self.u[np.array(nodes) - 1] - self.u[a - 1]); links += [(g, a, *q)] + [(g, b, *(-x * q)) for b, x in zip(nodes, w) if x > 0]; el[a - 1] += q; el[np.array(nodes) - 1] -= np.outer(w, q)
         spc = [(i, *-el[i - 1]) for i in self.fix]
         for p, (ref, nodes) in self.rbe.items():
             q = -el[np.array(nodes) - 1]; M = np.cross(X[np.array(nodes) - 1] - X[ref - 1], q).sum(0); links += [(f"{SHAFTS[p]}, RBE", x, *y) for x, y in zip(nodes, q)] + [(f"{SHAFTS[p]}, RBE", ref, *-q.sum(0))]

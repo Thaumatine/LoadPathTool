@@ -6,6 +6,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import spsolve
 from branches import branches
 from forceflow import ForceFlow
+from loads import bolt_check
 H, E, NU, KP = 10., 2e5, .3, 1e7
 lam, mu = E*NU/(1+NU)/(1-2*NU), E/2/(1+NU)
 C = np.diag([2*mu]*3+[mu]*3); C[:3, :3] += lam
@@ -120,6 +121,10 @@ for e in els:                                                                # t
     assert np.allclose(sig, sig.T, atol=1e-5) and np.allclose(Fe[e], -sig@[0, 0, 1], atol=1e-5)
 b = branches(ds); bolt = next(r for r in b.rows if set(r["elements"].tolist()) <= set(shank)); print(b)      # the bolt is found as a branch
 assert np.isclose(bolt["along"], row["change"][0], atol=1e-3*Q) and np.allclose(sum(r["force"] for r in b.rows), [0, 0, Q], atol=1e-6*Q)
+for s in (s1, s2):                                                           # bolt force and bending without naming a cut
+    B = bolt_check(s, [3])[0]; print(bolt_check(s, [3])); z = B["centre"][2] + B["at"] * B["axis"][2]; cut = s.section((35, 35, z), (0, 0, 1), [e for e, v in els.items() if v[2] == 3])
+    assert abs(B["axis"][2]) > .999 and -1 < z < 41 and np.isclose(B["axial"], cut["axial"], rtol=1e-6) and np.isclose(B["bending"], np.linalg.norm(cut["moment"][:2]), rtol=1e-3, atol=1.)
+    assert all(np.linalg.norm(s.section((35, 35, z), (0, 0, 1), shank)["moment"][:2]) < 1.001 * B["bending"] + 1 for z in (10., 20., 30.))       # the worst cut is reported
 En = ds.flow((0, 0, 1)); got = sum(w for w, _ in ds.paths(En, 400)); print(f"change, 400 strongest paths carry {got:.0f} of {Q:.0f} N")
 ds.write_vtk("bolt_change", (0, 0, 1))
 print("ALL CHECKS PASSED")

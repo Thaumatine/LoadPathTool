@@ -407,11 +407,11 @@ class ForceFlow:
         Divide by element volume for a flux in stress units."""
         return dict(zip(self.mesh.eid.tolist(), self._element_vectors(direction)))
 
-    def _element_vectors(self, direction):
-        """direction: a vector, or a function (node rows, forces) -> what flows."""
+    def _element_vectors(self, direction, each=None):
+        """direction: a vector, or a function (node rows, forces) -> what flows. each: the same with element rows."""
         m = self.mesh; J = np.zeros((len(m.eid), 3))
-        if not callable(direction): d = np.asarray(direction, float); d = d / np.linalg.norm(d); direction = lambda n, f: f @ d
-        for n, e, f in self.gpf_blocks(): J += add_up(e, (m.X[n] - m.cen[e]) * direction(n, f)[:, None], len(J))
+        if each is None and not callable(direction): d = np.asarray(direction, float); d = d / np.linalg.norm(d); direction = lambda n, f: f @ d
+        for n, e, f in self.gpf_blocks(): J += add_up(e, (m.X[n] - m.cen[e]) * (each(n, e, f) if each else direction(n, f))[:, None], len(J))
         return J
 
     def volumes(self):

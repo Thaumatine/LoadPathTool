@@ -23,6 +23,38 @@ def shaft_axis(ff, parts):
     a = v[:, 2 if last else 0]; return c, a * np.sign(a[np.abs(a).argmax()])
 
 
+def find_shafts(ff, names=None):
+    """{name: [property ids]}: the round parts that pass torque on about their own axis, put together where
+    they share an axis and touch (a shaft and its gears). A suggestion: check the list. Bearing races and
+    bolts are left out, as they carry no torque. names = {property id: name} names each shaft after its longest part."""
+    m = ff.mesh; u, code = np.unique(m.part, return_inverse=True); code = code.ravel(); k = len(u); A, C, size, good = np.zeros((k, 3)), np.zeros((k, 3)), np.ones(k), np.zeros(k, bool)
+    for i in range(k):
+        e = np.flatnonzero(code == i)
+        if len(e) < 8 or not m.V[e].sum(): continue
+        with warnings.catch_warnings(record=True) as w: warnings.simplefilter("always"); C[i], A[i] = shaft_axis(ff, [u[i]])
+        rows = np.unique(np.concatenate([c[code[q] == i].ravel() for _, q, c in m.groups])); r = m.X[rows] - C[i]; b = np.linalg.svd(A[i][None])[2][1:]; x, y = r @ b[0], r @ b[1]
+        rim = np.zeros(12); np.maximum.at(rim, ((np.arctan2(y, x) / (2 * np.pi) + 1.01) * 12).astype(int) % 12, np.hypot(x, y))      # a square is as "round" as a circle by its inertia, but not by its rim
+        good[i] = not w and rim.min() > .92 * rim.max(); size[i] = np.linalg.norm(np.ptp(m.cen[e], axis=0))
+    J = ff._element_vectors(None, lambda n, e, f: np.einsum("ij,ij->i", f, np.cross(A[code[e]], m.X[n] - C[code[e]]))); T = np.zeros(k)
+    for i in np.flatnonzero(good):                                # net torque through slices along the axis (shaft) and through rings (gear)
+        e = np.flatnonzero(code == i); r = m.cen[e] - C[i]; s = r @ A[i]; out = r - s[:, None] * A[i]; q = np.linalg.norm(out, axis=1); net = 0.
+        for x, d in ((s, np.broadcast_to(A[i], out.shape)), (q, out / np.maximum(q, 1e-12)[:, None])):
+            step = np.ptp(x) / 8
+            if step > 1e-3 * size[i]: net = max(net, np.abs(np.bincount(((x - x.min()) / step).astype(int).clip(0, 7), np.einsum("ij,ij->i", J[e], d))).max() / step)
+        good[i] = net * size[i] > .2 * np.linalg.norm(J[e], axis=1).sum(); T[i] = net
+    pick = np.flatnonzero(good & (T > 1e-3 * T.max())); node = {i: np.zeros(len(m.nid), bool) for i in pick}; group = {i: i for i in pick}
+    for _, e, c in m.groups:
+        for i in pick: node[i][c[code[e] == i]] = True
+    g, n, _ = ff.rows("link"); n = m.node(n)
+    for i in pick:
+        for j in pick:
+            if j <= i or abs(A[i] @ A[j]) < .999 or np.linalg.norm(np.cross(C[j] - C[i], A[i])) > .02 * max(size[i], size[j]): continue
+            if (node[i] & node[j]).any() or len(np.intersect1d(g[node[i][n]], g[node[j][n]])): old = group[j]; group = {a: group[i] if b == old else b for a, b in group.items()}
+    out = {}
+    for b in dict.fromkeys(group.values()): v = [i for i in pick if group[i] == b]; out[(names or {}).get(u[max(v, key=lambda i: np.ptp(m.cen[code == i] @ A[i]))].item(), f"shaft {len(out) + 1}")] = [u[i].item() for i in v]
+    return out
+
+
 class shaft_torque:
     """sources  [(name, position along the axis, torque)]: + is put in, - is taken out (right-hand rule about `axis`)
     peak     largest torque through any cross-section;  `at` its position along the axis, from `point`

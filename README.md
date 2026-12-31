@@ -23,6 +23,7 @@ crosses a free surface. Each line then carries a fixed force and ends at a suppo
 | `branches.py` | Finds the branches by itself, with the exact force and moment in each |
 | `flowlines.py` | Balanced flow field and line tracing |
 | `shafts.py` | Torque in shafts: what puts it in, what takes it out, the peak |
+| `loads.py` | External and internal loads apart; axial force and bending of bolts |
 | `forceflow_view.py` | 3D views in PyVista: flow lines, summary, two designs side by side, torque |
 | `loadpath_tools.py` | Optional design tools: force through a part, what moved between two states. Some of them (U*, stiffening value, load balance) need a stiffness matrix or a second solution |
 
@@ -90,7 +91,10 @@ All views (`view`, `view_summary`, `view_compare`, `view_torque`) are PyVista:
   in double resolution and print its camera.
 - `camera=(1, -1, .5)` looks from that side and fits the model in the frame. A printed camera works too, so
   the next model can be shown from exactly the same place.
-- `show=[1, 4]` draws only these property ids, which helps in a large assembly. The lines are always drawn everywhere.
+- With many parts, those that no line runs through are drawn as a thin outline and the picture is framed on the others.
+  `show=[1, 4]` draws only these property ids. The lines are always drawn everywhere.
+- `color_by="end"` lists the parts where the lines end. `names={1: "Housing", 7: "Pinion"}` replaces the property
+  ids in that list. Beyond eight parts, the ones with the fewest lines share grey.
 
 ## Shafts, gears and torque
 
@@ -105,12 +109,37 @@ print(shaft_torque(ff, [3, 7], "input"))                          # from shafts 
 
 - `shafts=` lets force lines take the shortest way through these parts. The force through each
   cross-section and into each bearing stays exact, but the route inside the shaft is simplified.
+- `shafts="auto"`, and `view_torque(ff)` without a list, find the shafts and their gears by themselves: round parts that pass
+  torque on about their own axis. `print(find_shafts(ff))` shows the result. Check it once per model.
 - `view_torque()` follows the torque about the axis of each shaft. The lines run from the tooth to the
   other gear or to the support. The axis is found from the shape, or give `axes={name: (point, direction)}`.
 - Each line is the same share of the torque of its own shaft, so in a gear train without losses it is
   also the same share of the power in every shaft. Units N and mm are assumed; change with `unit=`.
 - A rotational SPC on an RBE carries no force, only a moment. Give `reactions` as
   `(node, fx, fy, fz, mx, my, mz)` so that it is recognised as a support. The same goes for `applied` torques.
+
+## External and internal loads
+
+```python
+from loads import Loads, view_loads, bolt_check, view_bolts
+print(Loads(ff, names)); view_loads(ff, names)                             # which loads there are
+view_loads({"Gear forces": s2.minus(s1), "Thrust": s3.minus(s2)}, names)   # their paths, step by step
+print(bolt_check(s1, [12])); view_bolts(s1, [12])                          # bolts after tightening
+```
+
+- **Internal** loads are pairs that cancel in force and moment (within 3 %), such as the tooth forces of a mesh. A good
+  path is a short closed loop. Where shafts are held by rotational SPCs, the housing still passes the reaction torque
+  (output minus input torque) to its supports. It is printed. The title says how much of the force goes via the supports: the
+  part that holds the reaction torque is needed, any more than that is mounts working against each other.
+- **External** loads are all others. They end at the supports.
+- The kinds can be read from any result, but **the paths need separate steps**, for example preload, then gear forces, then thrust.
+  Where loads act together there is only one total force flow, and the lines of one load can end at another just because
+  that one is larger. Only the map of the loads is drawn then. With friction the order of the steps can matter a little.
+  If the gear forces alone do not converge, put the thrust first: any order works, as long as they are separate.
+- Shaft torque needs no separate steps: `view_torque()` is the same with or without thrust, as thrust along a shaft gives no torque.
+- `bolt_check()` gives axial force, shear and bending of every bolt from GPFORCE at cuts along the shank. A bolt that is supported
+  unevenly bends while it is tightened: a high bending stress with preload alone. One property id may hold many bolts.
+- `view_bolts()` draws the closed loops of the bolt force through the clamped parts, coloured by bending.
 
 ## Gravity and g-loads
 
@@ -169,6 +198,7 @@ Run from `examples/`:
 - `example_3d.py`, `casting_tools.py`: casting with uneven supports, and all the design tools
 - `example_bracket.py`, `bracket_study.py`: 10 kg on a ribbed bracket with five preloaded bolts
 - `example_gearbox.py`: two bevel gear pairs and three shafts, force and torque
+- `example_drive.py`: small marine drive with thrust, side force and tooth forces
 - `example_house.py`: two-storey timber-frame house under snow, floor load, weight and wind
 - `example_manifold.py`, `manifold_lines.py`: exhaust manifold heated and cooled on a cylinder head, with slip
 
