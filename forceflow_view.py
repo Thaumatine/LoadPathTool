@@ -56,7 +56,7 @@ def ids(ff, shafts):
     return [p for v in shafts.values() for p in v] if isinstance(shafts, dict) else list(shafts)
 
 
-def flow_lines(ff, direction, n=100, seed_elements=None, uplift=True, field=None, branches=None, shafts=()):
+def flow_lines(ff, direction, n=100, seed_elements=None, uplift=True, field=None, branches=None, shafts=(), sheet=0.):
     """[{points, flux, end, start_part, end_part, uplift, own, branch}], and the force per line.
 
     Lines from the load carry P/n each; those of a mass load start inside the material.
@@ -67,8 +67,9 @@ def flow_lines(ff, direction, n=100, seed_elements=None, uplift=True, field=None
     to support, or, if the supports carry nothing, along the closed loops inside; the force
     per line is then nan, and the lines show the route only.
     With seed_elements, lines run both ways from a cut through those elements.
-    shafts = property ids of shafts and gears, or "auto": no corkscrews there (see FlowField)."""
-    F = field or FlowField(ff, direction, ids(ff, shafts)); out = []; size = F.size
+    shafts = property ids of shafts and gears, or "auto": no corkscrews there (see FlowField).
+    sheet = thickness of sheet metal: no loops inside the sheet (see FlowField)."""
+    F = field or FlowField(ff, direction, ids(ff, shafts), sheet); out = []; size = F.size
     def add(R, start, up):
         for (p, m, e, t, v), s in zip(R, start):
             own = F.element(v); out.append(dict(own=own, points=p, flux=m, end=e, start_part=F.part(s), end_part=F.part(t), uplift=up, branch=branches.of_line(own) if branches else -1))
@@ -108,7 +109,7 @@ def winding(F, lines):
     for l in lines:
         c = code[m.elem(l["own"])]; total += np.bincount(c, np.linalg.norm(np.diff(l["points"], axis=0), axis=1), len(names)); count[np.unique(c)] += 1
     bad = [str(names[i]) for i in np.flatnonzero(count > .02 * len(lines)) if total[i] / count[i] > 2.5 * np.linalg.norm(np.ptp(m.cen[code == i], axis=0))]
-    if bad: warnings.warn(f"The lines go round and round in part {', '.join(bad)}. For shafts under torque, use shafts=[{', '.join(bad)}] or view_torque()")
+    if bad: warnings.warn(f"The lines go round and round in part {', '.join(bad)}. For shafts under torque, use shafts=[{', '.join(bad)}] or view_torque(). For bent sheet metal, use sheet= its thickness")
 
 
 def held_parts(ff):
@@ -195,7 +196,7 @@ def keep(p, name="loadpath"):
 
 
 def view(ff, direction, n=100, seed_elements=None, cut=None, color_by="flux", radius=None, clim=None, title=None,
-         screenshot=None, plotter=None, camera=None, part_colors=None, lines=None, branches=None, shafts=(), show=None, names=None):
+         screenshot=None, plotter=None, camera=None, part_colors=None, lines=None, branches=None, shafts=(), show=None, names=None, sheet=0.):
     """Flow lines in a see-through body. cut=("x"|"y"|"z", value) shows only the half
     beyond that plane. color_by: "flux" or "end" (part the line ends in). With branches =
     branches(ff), lines are coloured by branch and labelled with its share of the load.
@@ -204,7 +205,7 @@ def view(ff, direction, n=100, seed_elements=None, cut=None, color_by="flux", ra
     all; lines are drawn everywhere. names = {property id: name} for the list of colours.
     camera = viewing direction such as (1, -1, .5) or a full PyVista camera position. In the
     window, k saves the picture and prints the camera."""
-    L, w = lines or flow_lines(ff, direction, n, seed_elements, branches=branches, shafts=shafts); by = "branch" if branches else "end_part" if color_by == "end" else None
+    L, w = lines or flow_lines(ff, direction, n, seed_elements, branches=branches, shafts=shafts, sheet=sheet); by = "branch" if branches else "end_part" if color_by == "end" else None
     p = plotter or pv.Plotter(off_screen=screenshot is not None, window_size=(1600, 1150)); p.set_background("#ffffff")
     size = tets(ff).size; o = [0, 0, 0]; thick = radius or line_radius(L, w, size)
     if cut: o["xyz".index(cut[0])] = cut[1]
@@ -225,7 +226,7 @@ def view(ff, direction, n=100, seed_elements=None, cut=None, color_by="flux", ra
     for k, ls in groups.items():
         P, C, M, a = [], [], [], 0
         for l in ls:
-            x, m = smooth(l["points"], l["flux"], max(size * .03, 4 * thick))
+            x, m = smooth(l["points"], l["flux"], max(size * .03, 4 * thick, 4 * sheet))
             if len(x) < 2: continue
             P.append(x); M.append(m); C += [len(x), *range(a, a + len(x))]; a += len(x)
         if not P: continue

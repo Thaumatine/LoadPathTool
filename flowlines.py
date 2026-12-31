@@ -13,7 +13,7 @@ from collections import defaultdict
 import warnings
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.sparse.linalg import splu
 from scipy.spatial import cKDTree
 from forceflow import CORNERS, add_up, blocks
@@ -79,11 +79,16 @@ class FlowField:
     take the shortest way instead. The force through every cross-section and into every
     bearing stays exact; only the route inside the shaft is simplified. Use Torque to see the torque.
 
+    sheet = thickness of sheet metal or thin walls. Where a sheet bends, force runs out along one face
+    and back along the other, so lines turn round inside the thickness and near bolts. With sheet=
+    the model is divided into patches about four thicknesses wide. The net force from patch to patch
+    and into every bolt stays exact; only the loops inside a patch are left out.
+
     X, T, V, nbr, row   see Tets
     q      force leaving through each face
     src    force that starts inside each tet (gravity, g-load)
     """
-    def __init__(self, ff, direction, shafts=()):
+    def __init__(self, ff, direction, shafts=(), sheet=0.):
         m = ff.mesh; g = tets(ff); self.ff = ff; self.torque = isinstance(direction, Torque); self.calm = np.isin(m.part, list(shafts))
         if self.torque: t = direction; self.d = t.axis; self.along = lambda n, F: np.einsum("ij,ij->i", F, np.cross(t.axis, m.X[n] - t.point))
         else: d = np.asarray(direction, float); self.d = d = d / np.linalg.norm(d); self.along = lambda n, F: np.asarray(F, float) @ d
@@ -109,7 +114,9 @@ class FlowField:
         lam, self.iterations = self._balance(L, W.reshape(-1, 4).sum(1), r); num = den = 0.
         for s in blocks(4 * nt):
             f = np.arange(s.start, s.stop); f = f[~out[s]]; dq = W[f] * (lam[f // 4] - lam[self.nbr[f] // 4]); num += (dq ** 2 / W[f]).sum(); den += (q[f] ** 2 / W[f]).sum(); q[f] += dq
-        self.correction = float(np.sqrt(num / max(den, 1e-300))); self.imbalance = float(np.abs(q.reshape(-1, 4).sum(1) - self.src).max() / ref); self._entry()
+        self.correction = float(np.sqrt(num / max(den, 1e-300))); self.imbalance = float(np.abs(q.reshape(-1, 4).sum(1) - self.src).max() / ref)
+        if sheet: self._patches(4 * sheet, W, out)
+        self._entry()
 
     def flux(self, t):
         """Flux vector |force/area| at the centre of tets t."""
@@ -132,6 +139,28 @@ class FlowField:
             if max(r.max(), -r.min()) <= stop: return x, i
             z = pre(r); new = r @ z; p = z + new / rz * p; rz = new; Ap = diag * p - L @ p; a = rz / (p @ Ap); x += a * p; r -= a * Ap
         warnings.warn("The balance did not fully converge"); return x, max_steps
+
+    def _patches(self, h, W, out):
+        """Keeps the net flow between patches of width h, and takes the shortest way inside each patch."""
+        nt = len(self.T); q = self.q; n4 = np.arange(4 * nt); C = self.X[self.T].mean(1); i = n4[~out]; j = self.nbr[i] // 4; i4 = i // 4
+        # one label for every clamped or loaded spot, such as a bolt; the rest is filled with evenly spread seeds
+        f = np.flatnonzero(out & (self.kind != FREE) & (self.kind != INSIDE)); label = np.full(nt, -1); P = self.nodes_of(f)
+        if len(f):
+            code = np.unique(np.c_[self.kind[f], self.group[f]], axis=0, return_inverse=True)[1].ravel(); node = np.unique(P + len(self.X) * code[:, None], return_inverse=True)[1].reshape(P.shape)
+            spot = connected_components(sp.csr_matrix((np.ones(3 * len(f)), (np.repeat(np.arange(len(f)), 3), len(f) + node.ravel())), (len(f) + node.max() + 1,) * 2), False)[1][:len(f)]; spot = np.unique(spot, return_inverse=True)[1].ravel()
+            X = self.X[P].mean(1); lo, hi = np.full((spot.max() + 1, 3), np.inf), np.full((spot.max() + 1, 3), -np.inf); np.minimum.at(lo, spot, X); np.maximum.at(hi, spot, X); small = np.linalg.norm(hi - lo, axis=1) < 4 * h; k = small[spot]; label[f[k] // 4] = spot[k]
+        tree = cKDTree(C); seen = np.zeros(nt, bool); s = np.flatnonzero(label >= 0); new = label.max() + 1
+        if len(s): seen[np.unique(np.concatenate(tree.query_ball_point(C[s], .6 * h)).astype(int))] = True
+        for t in np.random.default_rng(0).permutation(nt):
+            if not seen[t]: seen[tree.query_ball_point(C[t], .8 * h)] = True; label[t] = new; new += 1
+        for b in np.setdiff1d(self.body, self.body[label >= 0]): label[np.flatnonzero(self.body == b)[0]] = new; new += 1
+        G = sp.csr_matrix((np.linalg.norm(C[i4] - C[j], axis=1) + 1e-9, (i4, j)), (nt, nt)); s = np.flatnonzero(label >= 0); g = label[dijkstra(G, indices=s, min_only=True, return_predecessors=True)[2]]
+        inner = np.zeros(4 * nt, bool); inner[i] = g[i4] == g[j]; A = np.concatenate([np.linalg.norm(self._area(np.arange(b.start, b.stop)), axis=1) for b in blocks(4 * nt)])
+        k = np.flatnonzero(~inner & ~(out & (self.kind == FREE))); key = np.c_[g[k // 4], np.where(out[k], -1 - self.kind[k].astype(int), 0), np.where(out[k], self.group[k], 0)]; key[~out[k], 2] = g[self.nbr[k[~out[k]]] // 4]
+        u = np.unique(key, axis=0, return_inverse=True)[1].ravel(); q[k] = (np.bincount(u, q[k]) / np.bincount(u, A[k]))[u] * A[k]; q[inner] = 0; q[out & (self.kind == FREE)] = 0
+        L = sp.csr_matrix((W[inner], (np.flatnonzero(inner) // 4, self.nbr[inner] // 4)), (nt, nt)); self.body = connected_components(L, False)[1]; r = self.src - q.reshape(-1, 4).sum(1)
+        bal = np.bincount(self.body, r); r -= (bal / np.bincount(self.body, self.V))[self.body] * self.V; self.patch, self.patch_error = g, float(np.abs(bal).max() / self.ref)
+        lam, _ = self._balance(L, np.asarray(L.sum(1)).ravel(), r); k = np.flatnonzero(inner); q[k] = W[k] * (lam[k // 4] - lam[self.nbr[k] // 4])
 
     def _boundary(self, evol):
         """Nodal loads, reactions and contact forces as flow through the outer faces; mass loads as flow from inside."""

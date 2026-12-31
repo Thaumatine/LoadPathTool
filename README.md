@@ -147,6 +147,26 @@ A mass load starts everywhere inside the material, not on a surface. OLOAD does 
 apart, so call `mass_load()` first. It checks that most nodes really carry density x acceleration
 and warns if they do not. Lines then start inside the material as well, in proportion to the mass.
 
+## Sheet metal
+
+Where a sheet bends, force runs out along one face and back along the other, so lines turn round inside
+the thickness and near bolts and hardly get anywhere. Give the thickness (the largest, if there are several):
+
+```python
+view(ff, b.d, branches=b, sheet=4.)                            # 4 mm sheet
+```
+
+The model is then divided into patches about four thicknesses wide. The net force from patch to patch and into
+every bolt stays exact, only the loops inside a patch are left out. Bending stress itself is not in this picture.
+Needs solid elements; one CTETRA10 through the thickness is enough.
+
+## Parts shaken by an engine
+
+The engine gives a bracket a motion, not a force. The force comes from the mass on the bracket, runs from there to
+the bolts, and turns round every half period. Use one frequency and one phase angle of a frequency response,
+the one where the force on the block peaks, and call `inertia_load()` as for a mode.
+`examples/example_pump.py` shows it for a 10 kg pump on an inline six.
+
 ## Vibration modes
 
 A mode shape is a static state whose only load is inertia, so one mode of a normal modes run works
@@ -202,7 +222,7 @@ Run from `examples/`:
 - `example_house.py`: two-storey timber-frame house under snow, floor load, weight and wind
 - `example_manifold.py`, `manifold_lines.py`: exhaust manifold heated and cooled on a cylinder head, with slip
 
-`web/` holds the interactive pages. Serve a folder with `python -m http.server` to open one. `web/drive/index.html`, the marine gearbox, has its data inside and opens with a double-click; `examples/drive_export.py` renews that data.
+`web/` holds the interactive pages. Serve a folder with `python -m http.server` to open one. `web/drive/index.html`, the marine gearbox, has its data inside and opens with a double-click; `examples/drive_export.py` renews that data. So has `web/pump/index.html`, a pump bracket shaken by an engine, from `examples/pump_export.py`.
 
 ## Thermal loads and preload
 
