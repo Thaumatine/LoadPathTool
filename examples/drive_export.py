@@ -1,5 +1,5 @@
-"""Writes web/drive/scene.json from example_drive.py: the parts, and the lines of torque, gear forces and external loads."""
-import json, os
+"""Writes the data in web/drive/index.html from example_drive.py: the parts, and the lines of torque, gear forces and external loads."""
+import json, os, re
 import numpy as np
 from example_drive import Drive, NAMES
 from example_gearbox import SHAFTS
@@ -41,4 +41,4 @@ for pid, s in skin(both).items():
     e = s.extract_feature_edges(40, boundary_edges=False, manifold_edges=False, non_manifold_edges=False); q = e.points[e.lines.reshape(-1, 3)[:, 1:]] if e.n_points else np.zeros((0, 3)); parts.append(dict(name=NAMES[pid], v=r1(s.points), f=s.faces.reshape(-1, 4)[:, 1:].ravel().tolist(), e=r1(q)))
 n, R = both.rows("spc"); mounts = [both.xyz[i] for i in n if i not in both.turn["spc"]]; g, G = gears.rows("spc"); X = np.array([gears.xyz[i] for i in g])
 scene = dict(parts=parts, torque=torque(gears), gears=loads(gears), outer=loads(outer), bearings=dict(gears=bearings(gears), outer=bearings(outer), both=bearings(both)), reaction=round(float(np.linalg.norm(np.cross(X, G).sum(0))) / 1000, 1), mounts=[r1(np.mean([x for x in mounts if (x[0] < -50) == a], 0)) for a in (True, False)])
-f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "drive"); os.makedirs(f, exist_ok=True); f = os.path.join(f, "scene.json"); json.dump(scene, open(f, "w"), separators=(",", ":")); print(os.path.getsize(f)); print({k: v for k, v in scene.items() if k not in ("parts",) and k != "torque" and k != "gears" and k != "outer"}); print(scene["torque"]["peak"], [scene[q]["sets"] for q in ("gears", "outer")], scene["gears"]["held"])
+f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "web", "drive", "index.html"); page = open(f, encoding="utf-8").read(); page, hits = re.subn(r'(<script type="application/json" id="scene">\n).*?(\n</script>)', lambda m: m[1] + json.dumps(scene, separators=(",", ":")) + m[2], page, flags=re.S); assert hits == 1; open(f, "w", encoding="utf-8").write(page); print(os.path.getsize(f)); print({k: v for k, v in scene.items() if k not in ("parts",) and k != "torque" and k != "gears" and k != "outer"}); print(scene["torque"]["peak"], [scene[q]["sets"] for q in ("gears", "outer")], scene["gears"]["held"])

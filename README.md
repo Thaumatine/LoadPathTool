@@ -202,7 +202,7 @@ Run from `examples/`:
 - `example_house.py`: two-storey timber-frame house under snow, floor load, weight and wind
 - `example_manifold.py`, `manifold_lines.py`: exhaust manifold heated and cooled on a cylinder head, with slip
 
-`web/` holds the interactive pages. Serve a folder with `python -m http.server` to open one. `web/drive` is the marine gearbox; `examples/drive_export.py` writes its data.
+`web/` holds the interactive pages. Serve a folder with `python -m http.server` to open one. `web/drive/index.html`, the marine gearbox, has its data inside and opens with a double-click; `examples/drive_export.py` renews that data.
 
 ## Thermal loads and preload
 
